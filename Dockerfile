@@ -15,7 +15,7 @@
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 프론트 빌더. **런타임 이미지에 노드가 들어가지 않는다** — `dist/` 만 넘긴다.
-FROM public.ecr.aws/docker/library/node:22-bookworm-slim AS web
+FROM public.ecr.aws/docker/library/node:26-trixie-slim AS web
 
 WORKDIR /web
 
