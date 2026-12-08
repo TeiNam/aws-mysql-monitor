@@ -61,7 +61,8 @@ pub use error::{DomainError, Result};
 pub use ids::{ClusterId, DurBucket, InstanceId, RecordId};
 pub use inflight::{InFlightTracker, Observation, Tracked};
 pub use secret::{Secret, SecretString};
-pub use time::{Clock, DatePart, EpochMs, HourBucket, SystemClock, TimeRange};
+// `self::` — 같은 이름의 외부 크레이트 `time` 과 구분한다.
+pub use self::time::{Clock, DatePart, EpochMs, HourBucket, SystemClock, TimeRange};
 
 /// DynamoDB 항목 스키마 버전. 읽기 시 하위호환 처리의 기준
 /// ([04 §0](../../../.claude/docs/04-data-model.md)).
