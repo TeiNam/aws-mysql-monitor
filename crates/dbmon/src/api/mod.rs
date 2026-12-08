@@ -44,7 +44,7 @@ use dbmon_core::env::Env;
 use dbmon_core::pause::{PauseScope, PauseSet};
 use dbmon_core::ports::SlowQueryStore;
 use dbmon_core::rbac::AuthContext;
-use dbmon_core::time::{Clock, SystemClock, TimeRange};
+use dbmon_core::time::{Clock, SystemClock, TimeRange, to_epoch_ms};
 
 use crate::store::AppSlowQueryStore;
 use auth::{AuthPolicy, authenticate};
@@ -905,28 +905,24 @@ struct AggregateEnvelope<T> {
 /// 왜 KST 인가: 이 프로젝트의 리포트 시간대 기본값이 `Asia/Seoul` 이고, 참조
 /// 대시보드도 KST 로 월을 잘랐다. **UTC 로 자르면 매월 초 9시간이 이전 달로 간다.**
 fn month_range(month: &str) -> Option<TimeRange> {
-    use chrono::{FixedOffset, NaiveDate, TimeZone};
+    use time::{Date, Month, PrimitiveDateTime, Time, UtcOffset};
 
     let (y, m) = month.split_once('-')?;
     let year: i32 = y.parse().ok()?;
-    let mon: u32 = m.parse().ok()?;
-    if !(1..=12).contains(&mon) {
-        return None;
+    let mon = Month::try_from(m.parse::<u8>().ok()?).ok()?;
+    // `start` 가 먼저 연도를 검증하므로 아래 `year + 1` 은 넘치지 않는다.
+    let start = Date::from_calendar_date(year, mon, 1).ok()?;
+    let end = match mon {
+        Month::December => Date::from_calendar_date(year + 1, Month::January, 1),
+        _ => Date::from_calendar_date(year, mon.next(), 1),
     }
-    let kst = FixedOffset::east_opt(9 * 3600)?;
-    let start = NaiveDate::from_ymd_opt(year, mon, 1)?.and_hms_opt(0, 0, 0)?;
-    let (next_year, next_mon) = if mon == 12 {
-        (year + 1, 1)
-    } else {
-        (year, mon + 1)
-    };
-    let end = NaiveDate::from_ymd_opt(next_year, next_mon, 1)?.and_hms_opt(0, 0, 0)?;
+    .ok()?;
+    let kst = UtcOffset::from_hms(9, 0, 0).ok()?;
+    let kst_midnight =
+        |d: Date| to_epoch_ms(PrimitiveDateTime::new(d, Time::MIDNIGHT).assume_offset(kst));
     // **끝을 1ms 당긴다.** `TimeRange` 와 DynamoDB `BETWEEN` 은 양끝을 포함하므로,
     // 다음 달 0시를 그대로 두면 정확히 그 시각의 레코드가 **두 달에 모두** 잡힌다.
-    TimeRange::new(
-        kst.from_local_datetime(&start).single()?.timestamp_millis(),
-        kst.from_local_datetime(&end).single()?.timestamp_millis() - 1,
-    )
+    TimeRange::new(kst_midnight(start), kst_midnight(end) - 1)
 }
 
 /// 집계 파라미터 → 시간 범위.
@@ -2419,6 +2415,14 @@ mod tests {
         // 두 달이 겹치지 않는다 — 경계가 딱 맞물린다.
         let next = month_range("2026-09").expect("유효한 월");
         assert_eq!(next.from_ms(), r.to_ms() + 1);
+
+        // 12월은 이듬해 1월 0시에서 끊긴다.
+        let dec = month_range("2026-12").expect("유효한 월");
+        let jan = month_range("2027-01").expect("유효한 월");
+        // 2027-01-01 00:00 KST = 2026-12-31 15:00 UTC
+        assert_eq!(jan.from_ms(), 1_798_729_200_000);
+        assert_eq!(dec.to_ms(), jan.from_ms() - 1);
+
         assert!(month_range("2026-13").is_none());
         assert!(month_range("2026-00").is_none());
         assert!(month_range("nope").is_none());

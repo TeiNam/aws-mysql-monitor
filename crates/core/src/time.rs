@@ -3,7 +3,8 @@
 //!
 //! 1세대는 KST 문자열을 저장해서 집계가 어려웠다. 표시 시각 변환은 프론트엔드에서만 한다.
 
-use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
+// 외부 크레이트다. 이 모듈 이름도 `time` 이라 `::` 로 구분한다.
+use ::time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -42,7 +43,7 @@ impl HourBucket {
         Self(format!(
             "{:04}-{:02}-{:02}T{:02}",
             dt.year(),
-            dt.month(),
+            u8::from(dt.month()),
             dt.day(),
             dt.hour()
         ))
@@ -60,12 +61,12 @@ impl HourBucket {
             return None;
         }
         let y: i32 = self.0.get(0..4)?.parse().ok()?;
-        let mo: u32 = self.0.get(5..7)?.parse().ok()?;
-        let d: u32 = self.0.get(8..10)?.parse().ok()?;
-        let h: u32 = self.0.get(11..13)?.parse().ok()?;
-        Utc.with_ymd_and_hms(y, mo, d, h, 0, 0)
-            .single()
-            .map(|dt| dt.timestamp_millis())
+        let mo: u8 = self.0.get(5..7)?.parse().ok()?;
+        let d: u8 = self.0.get(8..10)?.parse().ok()?;
+        let h: u8 = self.0.get(11..13)?.parse().ok()?;
+        let date = Date::from_calendar_date(y, Month::try_from(mo).ok()?, d).ok()?;
+        let hour = Time::from_hms(h, 0, 0).ok()?;
+        Some(to_epoch_ms(PrimitiveDateTime::new(date, hour).assume_utc()))
     }
 
     /// `YYYY-MM` — `DR#<instance_id>#<yyyy-mm>` 파티션 키에 쓴다.
@@ -104,7 +105,7 @@ impl DatePart {
         Self(format!(
             "{:04}-{:02}-{:02}",
             dt.year(),
-            dt.month(),
+            u8::from(dt.month()),
             dt.day()
         ))
     }
@@ -169,8 +170,16 @@ impl TimeRange {
     }
 }
 
-fn to_utc(ms: EpochMs) -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(ms).unwrap_or(DateTime::UNIX_EPOCH)
+/// 시각 → epoch 밀리초. 1ms 미만은 **내림**이다 — 1970 이전에서도 `date_parts` 의
+/// `div_euclid` 와 같은 방향으로 자른다.
+pub fn to_epoch_ms(dt: OffsetDateTime) -> EpochMs {
+    dt.unix_timestamp() * 1000 + i64::from(dt.millisecond())
+}
+
+/// 표현 범위(±9999년) 밖은 epoch 로 떨어진다. 패닉하지 않는다.
+fn to_utc(ms: EpochMs) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
 /// 시각 공급자 포트. 테스트가 시간을 주입할 수 있어야 in-flight 상태 머신을
@@ -185,7 +194,7 @@ pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> EpochMs {
-        Utc::now().timestamp_millis()
+        to_epoch_ms(OffsetDateTime::now_utc())
     }
 }
 
@@ -239,6 +248,13 @@ mod tests {
         assert!(HourBucket("2026-08-19".into()).start_ms().is_none());
         assert!(HourBucket("bogus--bogus".into()).start_ms().is_none());
         assert!(HourBucket("2026-13-20T05".into()).start_ms().is_none());
+        // 달력 검증: 평년의 2/29 와 24시는 없다.
+        assert!(HourBucket("2026-02-29T00".into()).start_ms().is_none());
+        assert!(HourBucket("2026-08-20T24".into()).start_ms().is_none());
+        assert_eq!(
+            HourBucket("2028-02-29T23".into()).start_ms(),
+            Some(1_835_478_000_000)
+        );
     }
 
     #[test]
@@ -263,9 +279,15 @@ mod tests {
 
     #[test]
     fn epoch_boundaries_do_not_panic() {
-        for ms in [0, -1, i64::MIN, i64::MAX] {
-            let _ = HourBucket::from_epoch_ms(ms);
-            let _ = DatePart::from_epoch_ms(ms);
+        // 1970 이전은 내림(`date_parts` 의 `div_euclid` 와 같은 규칙), 표현 범위 밖은 epoch 로 떨어진다.
+        for (ms, hour) in [
+            (0, "1970-01-01T00"),
+            (-1, "1969-12-31T23"),
+            (i64::MIN, "1970-01-01T00"),
+            (i64::MAX, "1970-01-01T00"),
+        ] {
+            assert_eq!(HourBucket::from_epoch_ms(ms).as_str(), hour, "{ms}");
+            assert_eq!(DatePart::from_epoch_ms(ms).as_str(), &hour[..10], "{ms}");
         }
     }
 

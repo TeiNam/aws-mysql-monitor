@@ -33,7 +33,9 @@ dbmon-core = { path = "crates/core" }
 sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-chrono = { version = "0.4", default-features = false, features = ["std", "serde", "clock"] }
+# 달력 계산(epoch ms ↔ UTC·KST 날짜)과 RFC 3339 파싱. chrono 는 unmaintained 라
+# (RUSTSEC-2026-0543) 이것으로 바꿨다 — AWS SDK 가 이미 쓰는 크레이트라 트리가 늘지 않는다.
+time = "0.3"
 
 # core
 async-trait = "0.1"

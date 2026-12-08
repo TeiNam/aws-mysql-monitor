@@ -40,7 +40,7 @@
 //! `long_query_time` 은 우리가 통제하지 않는다. 그래서 **우리 임계값 미만을 버린다** —
 //! 임계값이 1초 이상임은 설정 검증이 보장하므로(`1..=3600`) 충돌이 불가능해진다.
 
-use dbmon_core::time::EpochMs;
+use dbmon_core::time::{EpochMs, to_epoch_ms};
 
 /// 파싱된 슬로우 로그 엔트리. **도메인 타입이 아니다** — 로그가 말한 것만 담는다.
 ///
@@ -443,13 +443,17 @@ fn is_safe_host(v: &str) -> bool {
 /// 찍히는데, 그걸 UTC 로 읽으면 시간대만큼 어긋난 레코드가 저장된다 — ±2초 병합 창이
 /// 통째로 빗나가고, 원인이 "병합이 안 된다" 로만 보인다. 그래서 **fail-closed** 다.
 fn parse_timestamp(s: &str) -> Result<EpochMs, ()> {
-    use chrono::{DateTime, Utc};
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
     if !s.ends_with('Z') && !s.contains('+') {
         return Err(());
     }
-    DateTime::parse_from_rfc3339(s)
-        .map(|t| t.with_timezone(&Utc).timestamp_millis())
+    // `time` 은 날짜와 시각 사이에 **아무 바이트나** 받는다. RFC 3339 가 허용하는 것만 받는다.
+    if !matches!(s.as_bytes().get(10), Some(b'T' | b't' | b' ')) {
+        return Err(());
+    }
+    OffsetDateTime::parse(s, &Rfc3339)
+        .map(to_epoch_ms)
         .map_err(|_| ())
 }
 
@@ -706,6 +710,25 @@ SELECT 1;
         assert_eq!(out.entries.len(), 1, "{:?}", out.skipped);
         // +09:00 22:48:54 == UTC 13:48:54
         assert_eq!(out.entries[0].ended_at_ms, 1_787_147_334_659);
+    }
+
+    /// 받는 형태의 경계. 구분자는 `T`·`t`·공백만, 소수는 9자리를 넘으면 버린다.
+    #[test]
+    fn timestamp_forms_at_the_edges() {
+        const AT: EpochMs = 1_787_147_334_000; // 2026-08-19T13:48:54Z
+        for (s, want) in [
+            ("2026-08-19T13:48:54Z", Some(AT)),
+            ("2026-08-19T13:48:54.659276Z", Some(AT + 659)),
+            ("2026-08-19t13:48:54.659276Z", Some(AT + 659)),
+            ("2026-08-19 13:48:54.659276Z", Some(AT + 659)),
+            ("2026-08-19T13:48:54.6592769999Z", Some(AT + 659)),
+            ("2026-08-19X13:48:54.659276Z", None),
+            ("2026-08-19T13:48:54.Z", None),
+            ("2026-02-30T13:48:54Z", None),
+            ("2026-08-19T24:00:00Z", None),
+        ] {
+            assert_eq!(parse_timestamp(s).ok(), want, "{s}");
+        }
     }
 
     /// 관리 명령은 쿼리가 아니다.
