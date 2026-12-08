@@ -3,7 +3,7 @@
 # 목표
 #   - **arm64 (Graviton)** 기본. 같은 성능에 20% 저렴하다
 #   - 런타임 이미지에 컴파일러·소스·`curl` 이 없다
-#   - 빌더와 런타임의 **glibc 버전이 같다**(bookworm) → 문서가 경고한 glibc 스큐 함정 회피
+#   - 빌더와 런타임의 **glibc 버전이 같다**(trixie) → 문서가 경고한 glibc 스큐 함정 회피
 #   - 비루트 실행
 #
 # 이미지는 **public.ecr.aws 미러**를 쓴다. Docker Hub 가 인증된 풀만 허용하도록 바뀌어
@@ -32,7 +32,7 @@ COPY web/ ./
 RUN npm run build
 
 # ─────────────────────────────────────────────────────────────────────────────
-FROM public.ecr.aws/docker/library/rust:1-slim-bookworm AS builder
+FROM public.ecr.aws/docker/library/rust:1-slim-trixie AS builder
 
 # `mysql_async` 의 rustls 백엔드가 aws-lc-rs 를 빌드하므로 cmake·clang 이 필요하다.
 RUN apt-get update \
@@ -58,7 +58,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 RUN ldd /dbmon | tee /dbmon.ldd
 
 # ─────────────────────────────────────────────────────────────────────────────
-FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime
+FROM public.ecr.aws/docker/library/debian:trixie-slim AS runtime
 
 # `ca-certificates` 는 AWS SDK 와 JWKS 조회(reqwest)의 TLS 검증에 필요하다 — 둘 다 시스템
 # CA 를 신뢰 루트로 쓴다. MySQL 은 임베드한 RDS CA 번들만 쓰므로 이것과 무관하다.
