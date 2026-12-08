@@ -49,7 +49,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: 태그 == Cargo 버전
         run: |
           set -euo pipefail
@@ -82,7 +82,7 @@ jobs:
     needs: [version-gate]
     if: always() && needs.version-gate.result != 'failure'
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       # **GHCR 는 대문자 경로를 거부한다** (`invalid reference format: repository
       # name must be lowercase`). `github.repository` 는 소유자의 대소문자를 그대로
@@ -91,10 +91,10 @@ jobs:
       - name: 이미지 경로 (소문자)
         run: echo "GHCR_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       - name: GHCR 로그인
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -102,7 +102,7 @@ jobs:
 
       - name: 빌드·푸시 (다이제스트만)
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -122,7 +122,7 @@ jobs:
           name=$(echo '${{ matrix.platform }}' | tr / -)
           echo "${{ steps.build.outputs.digest }}" > "/tmp/digests/$name"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: digest-${{ strategy.job-index }}
           path: /tmp/digests/*
@@ -147,16 +147,16 @@ jobs:
       - name: 이미지 경로 (소문자)
         run: echo "GHCR_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: /tmp/digests
           pattern: digest-*
           merge-multiple: true
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       - name: GHCR 로그인
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -164,7 +164,7 @@ jobs:
 
       - name: 태그 계산
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.GHCR_IMAGE }}
           tags: |

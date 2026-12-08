@@ -38,7 +38,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -55,7 +55,7 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
@@ -66,7 +66,7 @@ jobs:
   unit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # `--locked` 로 Cargo.lock 이 최신인지 함께 검증한다.
@@ -123,7 +123,7 @@ jobs:
           --health-cmd="mysqladmin ping -h127.0.0.1 -uroot -pdbmon-local-root"
           --health-interval=5s --health-timeout=5s --health-retries=20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -164,14 +164,14 @@ jobs:
   terraform:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: hashicorp/setup-terraform@v3
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
         with:
           # **1.11 이상이어야 한다.** `60-seed` 가 write-only 속성
           # (`password_wo`, `secret_string_wo`)을 쓴다 — 그 아래 버전은
           # "Write-only Attribute Not Allowed" 로 validate 에서 죽는다.
           # 로컬 개발자가 쓰는 버전과 같은 값으로 고정한다.
-          terraform_version: 1.15.8
+          terraform_version: 1.17.3
       - run: terraform fmt -recursive -check infra
       - name: 전 레이어 validate
         run: |
@@ -187,7 +187,7 @@ jobs:
   docs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: ./scripts/check-docs.py
 
   # ── 컨테이너 이미지: ARM64 를 네이티브 러너에서 빌드한다 ──────────────────
@@ -208,7 +208,7 @@ jobs:
   image:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           # 비교 기준 커밋이 필요하다. 얕은 클론이면 `git diff` 가 실패한다.
           fetch-depth: 0
@@ -235,11 +235,11 @@ jobs:
             echo "이미지에 영향 없음 — 건너뛴다"
             echo "build=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
         if: steps.scope.outputs.build == 'true'
       - name: 빌드
         if: steps.scope.outputs.build == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/arm64
