@@ -93,13 +93,14 @@ test-store:
 # 커밋 전에 돌리는 것 전부
 check: fmt-check lint test docs-check tf-check
 
+# infra/ 는 git 이 추적하지 않는다(로컬 전용). 없는 클론에서는 Terraform 단계를 건너뛴다.
 fmt:
     cargo fmt --all
-    terraform fmt -recursive infra
+    [ ! -d infra ] || terraform fmt -recursive infra
 
 fmt-check:
     cargo fmt --all -- --check
-    terraform fmt -recursive -check infra
+    [ ! -d infra ] || terraform fmt -recursive -check infra
 
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
@@ -112,9 +113,10 @@ docs-check:
 tf-check:
     #!/usr/bin/env bash
     set -uo pipefail
+    [ -d infra ] || { printf '  - infra/ 가 없다 (git 미추적, 로컬 전용) — 건너뛴다\n'; exit 0; }
     fail=0
-    # **fmt 를 먼저 본다.** CI 가 'terraform fmt -check' 를 돌리는데 여기 없어서
-    # 정렬 위반이 로컬을 통과하고 러너에서 7초에 죽었다. validate 만 보면 그걸 놓친다.
+    # **fmt 를 먼저 본다.** validate 만 보면 정렬 위반을 놓친다 — CI 에 있던 fmt 검사에
+    # 그렇게 걸린 적이 있다. 이제 CI 는 infra 를 보지 않으므로 여기가 유일한 검사다.
     if ! terraform fmt -check -recursive infra/ >/tmp/tf-fmt.txt 2>&1; then
       printf '  ✗ fmt 위반:\n'; sed 's/^/      /' /tmp/tf-fmt.txt
       printf '    → terraform fmt -recursive infra/\n'

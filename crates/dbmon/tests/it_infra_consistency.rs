@@ -4,6 +4,10 @@
 //! 드러난다. 아래 항목들은 전부 "조용히 데이터를 잃는" 부류다.
 //!
 //! Docker 도 AWS 도 필요 없다 — 파일만 읽는다.
+//!
+//! **`infra/` 는 공개하지 않는다**(gitignore). 클론·CI 에는 없으므로 Terraform 을 읽는 단정은
+//! `infra/` 가 있는 로컬에서만 돈다 — 설계 문서(`.claude/docs/`)를 읽는 검사와 같은 규칙이다.
+//! 코드·문서만 보는 단정은 어디서나 돈다.
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +23,13 @@ fn repo_root() -> PathBuf {
 fn read(rel: &str) -> String {
     let p = repo_root().join(rel);
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{} 를 읽을 수 없다: {e}", p.display()))
+}
+
+/// `infra/` 의 파일. **디렉터리째 없으면**(클론·CI) `None` 이고, 부른 쪽이 Terraform 단정을
+/// 건너뛴다. 디렉터리가 있는데 파일이 없으면 이름이 바뀐 것이므로 `read` 처럼 실패한다 —
+/// 그것까지 조용히 넘기면 로컬에서도 검사가 사라진다.
+fn read_infra(rel: &str) -> Option<String> {
+    repo_root().join("infra").is_dir().then(|| read(rel))
 }
 
 /// `id = "<name>"` 블록의 `expiration { days = N }` 을 찾는다.
@@ -121,7 +132,9 @@ fn lifecycle_days(tf: &str, rule_id: &str) -> u32 {
 /// 빈 화면**으로 나타나므로 알아채기 어렵다.
 #[test]
 fn item_ttl_does_not_outlive_the_s3_object_it_references() {
-    let tf = read("infra/layers/10-foundation/main.tf");
+    let Some(tf) = read_infra("infra/layers/10-foundation/main.tf") else {
+        return;
+    };
     let ttl35 = lifecycle_days(&tf, "ttl35");
     let ttl400 = lifecycle_days(&tf, "ttl400");
 
@@ -147,7 +160,9 @@ fn item_ttl_does_not_outlive_the_s3_object_it_references() {
 /// 핫 티어 경계 < 항목 TTL < S3 Lifecycle 이 한 줄로 성립해야 한다.
 #[test]
 fn retention_tiers_are_strictly_increasing() {
-    let tf = read("infra/layers/10-foundation/main.tf");
+    let Some(tf) = read_infra("infra/layers/10-foundation/main.tf") else {
+        return;
+    };
     let tier = dbmon_core::HOT_TIER_DAYS;
     let ttl = dbmon_core::HOT_TTL_DAYS;
     let s3 = lifecycle_days(&tf, "ttl35") as i64;
@@ -196,7 +211,9 @@ fn shard_count_matches_the_design_document() {
 /// 이 테스트는 기본값끼리의 관계를 커밋 시점에 잡는다.
 #[test]
 fn stop_timeout_default_exceeds_shutdown_grace_default() {
-    let tf = read("infra/layers/40-compute/variables.tf");
+    let Some(tf) = read_infra("infra/layers/40-compute/variables.tf") else {
+        return;
+    };
 
     let default_of = |var: &str| -> u64 {
         let start = tf
@@ -241,8 +258,14 @@ fn container_and_target_group_healthchecks_are_not_swapped() {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let ecs = strip_comments(read("infra/layers/40-compute/ecs.tf"));
-    let alb = strip_comments(read("infra/layers/40-compute/alb.tf"));
+    let (Some(ecs), Some(alb)) = (
+        read_infra("infra/layers/40-compute/ecs.tf"),
+        read_infra("infra/layers/40-compute/alb.tf"),
+    ) else {
+        return;
+    };
+    let ecs = strip_comments(ecs);
+    let alb = strip_comments(alb);
 
     // 컨테이너 헬스체크는 바이너리 서브커맨드를 쓴다(이미지에 curl 이 없다).
     assert!(
@@ -266,7 +289,8 @@ fn container_and_target_group_healthchecks_are_not_swapped() {
 /// 노출 범위가 전혀 다르다.
 #[test]
 fn slowlog_iam_scope_matches_what_the_code_reads() {
-    let iam = std::fs::read_to_string("../../infra/layers/40-compute/iam.tf").expect("iam.tf");
+    // IAM 쪽 단정은 `infra/` 가 있을 때만 본다. 코드 쪽 단정은 어디서나 돈다.
+    let iam = read_infra("infra/layers/40-compute/iam.tf");
 
     // 코드는 `FilterLogEvents` 만 부른다.
     let uses_describe_streams = std::fs::read_to_string("src/slowlog/fetch.rs")
@@ -276,20 +300,22 @@ fn slowlog_iam_scope_matches_what_the_code_reads() {
         !uses_describe_streams,
         "코드가 DescribeLogStreams 를 쓴다 — IAM 에 다시 추가해야 한다"
     );
-    assert!(
-        !iam.contains("logs:DescribeLogStreams"),
-        "IAM 에 쓰지 않는 액션이 남아 있다 — 권한이 근거 없이 넓다"
-    );
+    if let Some(iam) = &iam {
+        assert!(
+            !iam.contains("logs:DescribeLogStreams"),
+            "IAM 에 쓰지 않는 액션이 남아 있다 — 권한이 근거 없이 넓다"
+        );
 
-    // 폴백 범위가 `/aws/rds/*` 로 넓어지면 안 된다.
-    assert!(
-        !iam.contains(r#"log-group:/aws/rds/*""#),
-        "슬로우로그 IAM 이 /aws/rds/* 로 열려 있다 — audit 로그(모든 문장)까지 읽힌다"
-    );
-    assert!(
-        iam.contains("/aws/rds/instance/*/slowquery"),
-        "슬로우로그 그룹으로 좁혀지지 않았다"
-    );
+        // 폴백 범위가 `/aws/rds/*` 로 넓어지면 안 된다.
+        assert!(
+            !iam.contains(r#"log-group:/aws/rds/*""#),
+            "슬로우로그 IAM 이 /aws/rds/* 로 열려 있다 — audit 로그(모든 문장)까지 읽힌다"
+        );
+        assert!(
+            iam.contains("/aws/rds/instance/*/slowquery"),
+            "슬로우로그 그룹으로 좁혀지지 않았다"
+        );
+    }
 
     // 코드가 만드는 로그 그룹 이름 규칙과 IAM 패턴이 맞아야 한다.
     let fetch = std::fs::read_to_string("src/slowlog/fetch.rs").expect("fetch.rs");
@@ -305,10 +331,12 @@ fn slowlog_iam_scope_matches_what_the_code_reads() {
         fetch.contains("/aws/rds/cluster/{}/slowquery"),
         "Aurora 클러스터 그룹 이름을 만들지 않는다 — 그러면 Aurora 는 백필이 돌지 않는다"
     );
-    assert!(
-        iam.contains("/aws/rds/cluster/*/slowquery"),
-        "IAM 폴백에 Aurora 클러스터 그룹이 없다 — 코드가 맞아도 권한이 막는다"
-    );
+    if let Some(iam) = &iam {
+        assert!(
+            iam.contains("/aws/rds/cluster/*/slowquery"),
+            "IAM 폴백에 Aurora 클러스터 그룹이 없다 — 코드가 맞아도 권한이 막는다"
+        );
+    }
 
     // 스트림을 좁히는 코드가 있어야 한다. 클러스터 그룹에는 멤버 스트림이 여럿이므로
     // 필터가 없으면 한 멤버가 다른 멤버의 슬로우 쿼리를 자기 것으로 저장한다.
@@ -332,8 +360,9 @@ fn slowlog_iam_scope_matches_what_the_code_reads() {
 fn bedrock_iam_covers_the_models_the_ui_offers() {
     let ui = std::fs::read_to_string("../../web/src/components/settings/AiSection.tsx")
         .expect("AiSection.tsx");
-    let vars = std::fs::read_to_string("../../infra/layers/40-compute/variables.tf")
-        .expect("variables.tf");
+    let Some(vars) = read_infra("infra/layers/40-compute/variables.tf") else {
+        return;
+    };
 
     // `KNOWN_MODELS = [ … ]` 안의 문자열 리터럴을 뽑는다.
     let block = ui
@@ -388,9 +417,10 @@ fn bedrock_iam_covers_the_models_the_ui_offers() {
 /// 이름과 함정 경고**가 양쪽에 있는지 본다 — 그게 갈릴 때가 위험한 순간이다.
 #[test]
 fn the_install_guide_matches_the_iam_policies() {
-    let iam = std::fs::read_to_string("../../infra/layers/40-compute/iam.tf").expect("iam.tf");
-    let main_tf =
-        std::fs::read_to_string("../../infra/layers/40-compute/main.tf").expect("main.tf");
+    // Terraform 쪽 대조는 `infra/` 가 있을 때만 한다. 문서 쪽 단정은 CI 에서도 돈다 —
+    // 공개되는 IAM 정책은 이제 이 문서뿐이다.
+    let iam = read_infra("infra/layers/40-compute/iam.tf");
+    let main_tf = read_infra("infra/layers/40-compute/main.tf");
     // 설치 안내는 `docs/install*.md` 로 옮겼다 — README 는 링크만 갖는다. 설계 문서와 달리
     // 이 둘은 **공개 대상**이므로 CI 에도 있고, 없으면 실패하는 것이 맞다.
     let readmes = [
@@ -414,7 +444,9 @@ fn the_install_guide_matches_the_iam_policies() {
             "MetricsRead",
             "SlowLogRead",
         ] {
-            assert!(iam.contains(sid), "{name} 의 `{sid}` 가 iam.tf 에 없다");
+            if let Some(iam) = &iam {
+                assert!(iam.contains(sid), "{name} 의 `{sid}` 가 iam.tf 에 없다");
+            }
             assert!(doc.contains(sid), "iam.tf 의 `{sid}` 를 {name} 이 빠뜨렸다");
         }
 
@@ -445,10 +477,12 @@ fn the_install_guide_matches_the_iam_policies() {
         // `KmsUse` 의 `kms:ViaService` 에 S3 가 있었지만 이 롤에는 **S3 액션이 하나도
         // 없다**(플랜 오프로드를 지웠다). 쓸 수 없는 경로를 열어 두면 침해 시 열람 범위만
         // 넓어진다 — 같은 정책이 `Scan` 을 막는 것과 같은 이유다.
-        assert!(
-            !iam.contains("s3.${var.region}.amazonaws.com"),
-            "iam.tf 의 KmsUse 에 S3 경로가 다시 들어왔다 — 이 롤에는 S3 액션이 없다"
-        );
+        if let Some(iam) = &iam {
+            assert!(
+                !iam.contains("s3.${var.region}.amazonaws.com"),
+                "iam.tf 의 KmsUse 에 S3 경로가 다시 들어왔다 — 이 롤에는 S3 액션이 없다"
+            );
+        }
         for stmt in doc.split("```").skip(1).step_by(2) {
             if stmt.contains("kms:ViaService") {
                 assert!(
@@ -473,7 +507,9 @@ fn the_install_guide_matches_the_iam_policies() {
             "DBMON__DISCOVERY__ALLOWED_VPC_IDS",
             "DBMON__COLLECTOR__LITERAL_POLICY",
         ] {
-            assert!(main_tf.contains(key), "`{key}` 가 app_env 에 없다");
+            if let Some(main_tf) = &main_tf {
+                assert!(main_tf.contains(key), "`{key}` 가 app_env 에 없다");
+            }
             assert!(
                 doc.contains(key),
                 "{name} 의 태스크 정의 예시에 `{key}` 가 없다"

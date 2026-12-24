@@ -1241,14 +1241,16 @@ pub(crate) mod tests {
     /// 통합 테스트 33개를 통과한 채 프로덕션에서만 고아 정리를 죽였다.
     ///
     /// 이 테스트는 AWS 를 쓰지 않는다 — Terraform 파일을 읽어 문자열로 대조한다.
-    /// 그래서 `unit` 잡에서 돌고, 한쪽만 바꾸면 즉시 깨진다.
+    /// **`infra/` 는 공개하지 않으므로**(gitignore) 그 디렉터리가 있는 로컬에서만 돈다 —
+    /// 클론·CI 에서는 건너뛴다(`it_infra_consistency` 와 같은 규칙).
     #[test]
     fn the_test_table_projection_matches_terraform() {
-        let tf = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../infra/layers/10-foundation/main.tf"
-        ))
-        .expect("10-foundation/main.tf 를 읽을 수 없다");
+        let infra = concat!(env!("CARGO_MANIFEST_DIR"), "/../../infra");
+        if !std::path::Path::new(infra).is_dir() {
+            return;
+        }
+        let tf = std::fs::read_to_string(format!("{infra}/layers/10-foundation/main.tf"))
+            .expect("10-foundation/main.tf 를 읽을 수 없다");
 
         // `name = "<idx>"` 뒤의 첫 `non_key_attributes = [...]` 블록을 읽는다.
         let from_tf = |idx: &str| -> Vec<String> {

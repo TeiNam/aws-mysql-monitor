@@ -145,14 +145,12 @@ The full path: **container image → DynamoDB tables → IAM → networking → 
 per-database account → screen settings.**
 
 Everything below assumes `ap-northeast-2` and account `123456789012`; substitute your own.
-Terraform for all of it lives in [`infra/layers/`](infra/) — the manual steps are spelled out
-so you can audit what the Terraform does.
 
 ## Install
 
-The full install guide lives in **[docs/install.md](docs/install.md)** — both paths (by hand and
-with Terraform), the IAM policies with the traps called out, security groups, the task definition,
-verification, and a table of what breaks and why.
+The full install guide lives in **[docs/install.md](docs/install.md)** — the IAM policies with the
+traps called out, security groups, the task definition, verification, and a table of what breaks
+and why.
 
 Shortest possible path, for orientation:
 
@@ -196,7 +194,6 @@ crates/normalize   SQL normalization + literal masking + digests
 crates/planparse   EXPLAIN JSON → nodes, warnings, literal masking (T-16)
 crates/dbmon       adapters (AWS, MySQL, HTTP) + collector loops + binary
 web                React 19 + Tailwind 4 UI, embedded into the binary
-infra/layers       Terraform: 00-bootstrap → 10-storage → 40-compute → 60-seed
 docs               install guide (en/ko) + screenshots. Design documents are not published.
 ```
 

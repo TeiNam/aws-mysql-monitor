@@ -141,15 +141,12 @@ CloudWatch(CPU·여유 메모리·스토리지, 15분) 옆에 자체 수집(연�
 전체 경로: **이미지 → DynamoDB 테이블 → IAM → 네트워크 → ECS 서비스 → DB 계정 →
 화면 설정.**
 
-아래는 `ap-northeast-2`, 계정 `123456789012` 기준이다. Terraform 은
-[`infra/layers/`](infra/) 에 있고, 수동 절차를 다 적어 둔 이유는 그 Terraform 이
-무엇을 하는지 검토할 수 있어야 하기 때문이다.
+아래는 `ap-northeast-2`, 계정 `123456789012` 기준이다.
 
 ## 설치
 
-설치 안내 전체는 **[docs/install.ko.md](docs/install.ko.md)** 에 있다 — 손으로 만드는 경로와
-Terraform 경로, 함정을 짚은 IAM 정책, 보안 그룹, 태스크 정의, 확인 절차, 그리고 무엇이 왜
-깨지는지 표.
+설치 안내 전체는 **[docs/install.ko.md](docs/install.ko.md)** 에 있다 — 함정을 짚은 IAM 정책,
+보안 그룹, 태스크 정의, 확인 절차, 그리고 무엇이 왜 깨지는지 표.
 
 방향만 잡는 최단 경로:
 
@@ -193,7 +190,6 @@ crates/normalize   SQL 정규화 + 리터럴 마스킹 + 다이제스트
 crates/planparse   EXPLAIN JSON → 노드·경고, 리터럴 마스킹 (T-16)
 crates/dbmon       어댑터(AWS·MySQL·HTTP) + 수집 루프 + 바이너리
 web                React 19 + Tailwind 4 UI, 바이너리에 내장된다
-infra/layers       Terraform: 00-bootstrap → 10-storage → 40-compute → 60-seed
 docs               설치 안내(영/한) + 스크린샷. 설계 문서는 공개하지 않는다.
 ```
 

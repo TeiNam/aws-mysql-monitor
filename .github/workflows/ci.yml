@@ -1,7 +1,8 @@
 # CI — M0-11.
 #
 # 설계 원칙은 로컬과 같다: **AWS 자격증명 없이 전부 돌아간다.** 여기서 AWS 를 호출하는
-# 잡은 하나도 없다. `terraform validate` 도 `-backend=false` 로 백엔드 없이 돈다.
+# 잡은 하나도 없다. Terraform(`infra/`)은 공개하지 않으므로(gitignore) 여기서 검사하지 않는다 —
+# 로컬 `just tf-check` 가 맡는다.
 #
 # 통합 테스트는 MySQL 이 필요하므로 서비스 컨테이너로 띄운다. 이미지는
 # `public.ecr.aws` 미러다 — Docker Hub 는 로그인을 강제하므로 CI 에서 rate limit 에 걸린다.
@@ -159,29 +160,6 @@ jobs:
       - run: cargo test --workspace --locked
         env:
           DBMON_REQUIRE_DYNAMO: "1"
-
-  # ── Terraform: AWS 호출 없음 ──────────────────────────────────────────────
-  terraform:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: hashicorp/setup-terraform@v4
-        with:
-          # **1.11 이상이어야 한다.** `60-seed` 가 write-only 속성
-          # (`password_wo`, `secret_string_wo`)을 쓴다 — 그 아래 버전은
-          # "Write-only Attribute Not Allowed" 로 validate 에서 죽는다.
-          # 로컬 개발자가 쓰는 버전과 같은 값으로 고정한다.
-          terraform_version: 1.17.3
-      - run: terraform fmt -recursive -check infra
-      - name: 전 레이어 validate
-        run: |
-          set -euo pipefail
-          for d in infra/layers/*/; do
-            ( cd "$d"
-              terraform init -backend=false -input=false >/dev/null
-              terraform validate )
-            echo "  ✓ $(basename "$d")"
-          done
 
   # ── 문서 링크 ─────────────────────────────────────────────────────────────
   docs:
