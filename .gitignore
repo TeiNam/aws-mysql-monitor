@@ -3,17 +3,16 @@
 .env
 .env.local
 
-# Terraform
+# Terraform — **`infra/` 전체를 추적하지 않는다** (공개 레포). 레이어·tfvars·lock 파일이
+# 로컬에만 있다. 클론·CI 에는 없으므로 infra 를 읽는 테스트·문서 검사는 그 부재를 견딘다.
+# ⚠ 2026-12-24 이전 커밋에는 남아 있다.
+/infra/
+# infra/ 밖에 Terraform 파일이 생겨도 state·변수(실제 계정 ID 가 들어간다)가 커밋되지 않게 하는 안전망.
 **/.terraform/*
 *.tfstate
 *.tfstate.*
 *.tfplan
-# 실제 계정 ID·VPC ID·DB 리소스 id 가 들어간다. `.example` 만 커밋한다.
 *.tfvars
-!*.tfvars.example
-# `.terraform.lock.hcl` 은 **커밋한다** (HashiCorp 권고). provider 6.x 에서
-# GSI 의 hash_key 가 deprecated 되어 `key_schema` 로 바꿀 정도로 버전에 민감한 코드다.
-# 커밋하지 않으면 다른 사람·CI 가 다른 6.x 를 받아 다르게 동작한다.
 
 # 프론트
 web/node_modules

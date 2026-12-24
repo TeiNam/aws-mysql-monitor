@@ -13,8 +13,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 def markdown_files():
     """검사 대상 마크다운.
 
-    공개 문서(`docs/` = 설치 안내, README 두 개, `infra/README.md`)와 **있으면** 설계 문서를
-    본다. 설계 문서는 `.claude/docs/` 로 옮겼고 그 경로는 gitignore 된다 — 클론·CI 에는
+    공개 문서(`docs/` = 설치 안내, README 두 개)와 **있으면** 설계 문서·`infra/README.md` 를
+    본다. 설계 문서(`.claude/docs/`)와 `infra/` 는 gitignore 된다 — 클론·CI 에는
     없으므로 부재를 견뎌야 한다. 없다고 실패하면 CI 가 항상 빨갛다.
     """
     return sorted(
@@ -23,7 +23,7 @@ def markdown_files():
             *ROOT.glob(".claude/docs/*.md"),
             ROOT / "README.md",
             ROOT / "README.ko.md",
-            ROOT / "infra/README.md",
+            *ROOT.glob("infra/README.md"),
         ]
     )
 

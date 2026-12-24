@@ -11,34 +11,15 @@ Korean: [install.ko.md](install.ko.md).
 
 ---
 
-## 0. Two install paths
+## 0. Install path
 
-Sections 1–8 describe the **manual** path: every resource created by hand with the console or CLI.
-That is the reference — it shows exactly what the app needs and why each permission is narrowed.
+Sections 1–8 create every resource by hand with the console or CLI, and show exactly what the app
+needs and why each permission is narrowed. The maintainer deploys the same resources with
+Terraform, which is not published. If you codify them in your own IaC, treat these sections as
+the specification.
 
-There is also a **Terraform** path. It creates the same resources, split into independent layers
-with their own state, and is what the maintainer actually runs.
-
-| | Manual (§1–8) | Terraform (`infra/`) |
-|---|---|---|
-| When | evaluating, one environment, or no Terraform in your org | repeatable, multiple environments |
-| Effort | ~20 resources by hand | `terraform apply` per layer |
-| Drift | you own it | state owns it |
-| Layers | — | `00-bootstrap` → `10-foundation` → `(20/30/50/60)` → `40-compute` |
-
-Per-layer commands and required variables live in [`infra/README.md`](../infra/README.md).
-Two things about that path are worth stating here because they bite:
-
-- **Layer order is not advisory.** `40-compute` reads `10-foundation`'s state object directly, so
-  running it first fails at `plan`, not at `apply`.
-- **Keep the apply inputs in a file.** Terraform state does not store root-module input variables.
-  Lose them and you must reconstruct from live resources — and an apply that forgets
-  `db_auth_resource_ids` falls back to `dbuser:*/dbmon`, silently granting database auth to every
-  instance in the account. Copy `infra/layers/40-compute/dev.tfvars.example`, fill it in, and
-  always pass `-var-file`.
-
-Either way, §3 (IAM) and §4 (networking) are the sections to read carefully — the target
-database's security group is **not** managed by this project in either path.
+§3 (IAM) and §4 (networking) are the sections to read carefully — the target database's security
+group is **not** managed by this project.
 
 ## 1. Image
 
@@ -114,9 +95,7 @@ Two tables. **They must exist before the task starts** — the app does not crea
 | `GSI1` | `GSI1PK` | `GSI1SK` | digest → recent samples, and the sparse in-flight sweep |
 | `GSI2` | `GSI2PK` | `GSI2SK` | duration-bucket queries |
 
-Point-in-time recovery on both is advised. `terraform -chdir=infra/layers/10-storage apply`
-creates them with the right key schema (provider 6.x renamed `hash_key` inside GSIs — that is
-why the lock file is committed).
+Point-in-time recovery on both is advised.
 
 **There is no S3 offload.** Plans are stored inline on the record. A plan whose masked JSON
 exceeds 150 KB is dropped with the reason `too_large:<n>KB` and the rest of the record is kept —
@@ -212,8 +191,7 @@ aws dynamodb describe-table --table-name "dbmon-data-$ENV" \
 
 ## 3. IAM — task role
 
-The task role is the only identity the app uses. Nine statements, each narrowed on purpose;
-`infra/layers/40-compute/iam.tf` is the authoritative version.
+The task role is the only identity the app uses. Nine statements, each narrowed on purpose.
 
 ### 3.1 Storage
 
@@ -264,8 +242,7 @@ Scope is enforced in configuration instead (`discovery.allowed_vpc_ids`,
 ```
 
 **Enumerate the resource IDs.** `dbuser:*/dbmon` means "the `dbmon` account on *any* instance in
-this account" — production included. The Terraform variable `db_auth_resource_ids` falls back to
-that wildcard when left empty, so an apply that forgets it silently widens reach.
+this account" — production included.
 
 > The resource ID is **not** the instance name.
 >

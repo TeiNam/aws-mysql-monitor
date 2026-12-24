@@ -10,33 +10,13 @@ English: [install.md](install.md).
 
 ---
 
-## 0. 설치 경로는 둘이다
+## 0. 설치 경로
 
-§1~8 은 **손으로 만드는** 경로다 — 콘솔·CLI 로 리소스를 하나씩 만든다. 이게 기준이다:
-앱이 무엇을 필요로 하고 각 권한을 왜 좁혔는지가 그대로 보인다.
+§1~8 은 콘솔·CLI 로 리소스를 하나씩 만든다. 앱이 무엇을 필요로 하고 각 권한을 왜 좁혔는지가
+그대로 보인다. 관리자는 같은 리소스를 Terraform 으로 배포하지만 그 코드는 공개하지 않는다.
+직접 IaC 로 옮긴다면 이 절들을 명세로 삼는다.
 
-**Terraform** 경로도 있다. 같은 리소스를 만들지만 레이어별로 state 를 나눠 두고, 관리자가
-실제로 쓰는 것은 이쪽이다.
-
-| | 손으로 (§1~8) | Terraform (`infra/`) |
-|---|---|---|
-| 언제 | 평가용, 환경 하나, 또는 조직에 Terraform 이 없을 때 | 반복 가능하게, 환경 여러 개 |
-| 수고 | 리소스 20여 개를 손으로 | 레이어별 `terraform apply` |
-| 드리프트 | 사람이 관리한다 | state 가 관리한다 |
-| 레이어 | — | `00-bootstrap` → `10-foundation` → `(20/30/50/60)` → `40-compute` |
-
-레이어별 명령과 필수 변수는 [`infra/README.md`](../infra/README.md) 에 있다. 그 경로에서 물리는
-두 가지만 여기 적는다:
-
-- **레이어 순서는 권고가 아니다.** `40-compute` 는 `10-foundation` 의 state 객체를 직접 읽으므로,
-  먼저 돌리면 `apply` 가 아니라 **`plan` 이 죽는다.**
-- **apply 입력값을 파일로 둔다.** Terraform state 는 루트 모듈 입력 변수를 저장하지 않는다.
-  한 번 잃으면 살아 있는 리소스에서 역구성해야 하고, `db_auth_resource_ids` 를 빠뜨린 apply 는
-  `dbuser:*/dbmon` 으로 폴백해 **계정의 모든 인스턴스에 DB 인증을 조용히 허용한다.**
-  `infra/layers/40-compute/dev.tfvars.example` 를 채워 두고 항상 `-var-file` 로 apply 한다.
-
-어느 경로든 §3(IAM)·§4(네트워크)를 꼼꼼히 읽는다 — **대상 DB 의 보안 그룹은 두 경로 모두
-이 프로젝트가 관리하지 않는다.**
+§3(IAM)·§4(네트워크)를 꼼꼼히 읽는다 — **대상 DB 의 보안 그룹은 이 프로젝트가 관리하지 않는다.**
 
 ## 1. 이미지
 
@@ -112,9 +92,7 @@ docker run --rm dbmon:dev --version
 | `GSI1` | `GSI1PK` | `GSI1SK` | 다이제스트→최근 샘플, 진행 중 레코드 희소 스윕 |
 | `GSI2` | `GSI2PK` | `GSI2SK` | 소요시간 버킷 조회 |
 
-둘 다 PITR 을 권한다. `terraform -chdir=infra/layers/10-storage apply` 가 올바른 키
-스키마로 만든다(프로바이더 6.x 가 GSI 안의 `hash_key` 를 개명했다 — 락 파일을 커밋해 둔
-이유다).
+둘 다 PITR 을 권한다.
 
 **S3 오프로드는 없다.** 계획은 레코드에 인라인으로 저장된다. 마스킹된 JSON 이 150KB 를
 넘으면 `too_large:<n>KB` 사유와 함께 계획만 버리고 레코드는 남긴다 — 계획이 크다는 이유로
@@ -209,8 +187,7 @@ aws dynamodb describe-table --table-name "dbmon-data-$ENV" \
 
 ## 3. IAM — 태스크 롤
 
-앱이 쓰는 유일한 신원이다. 문장 9개를 각각 좁혀 놓았고, 정본은
-`infra/layers/40-compute/iam.tf` 다.
+앱이 쓰는 유일한 신원이다. 문장 9개를 각각 좁혀 놓았다.
 
 ### 3.1 저장소
 
@@ -261,8 +238,7 @@ aws dynamodb describe-table --table-name "dbmon-data-$ENV" \
 ```
 
 **리소스 ID 를 열거한다.** `dbuser:*/dbmon` 은 "이 계정 **모든** 인스턴스의 `dbmon` 계정"
-이고 프로덕션을 포함한다. Terraform 변수 `db_auth_resource_ids` 는 비워 두면 그 와일드카드로
-폴백하므로, 그 값을 빠뜨린 apply 가 조용히 범위를 넓힌다.
+이고 프로덕션을 포함한다.
 
 > 여기 들어가는 것은 인스턴스 **이름이 아니다.**
 >
