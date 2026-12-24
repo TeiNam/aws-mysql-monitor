@@ -240,6 +240,10 @@ jobs:
       - name: 빌드
         if: steps.scope.outputs.build == 'true'
         uses: docker/build-push-action@v7
+        env:
+          # 빌드마다 `*.dockerbuild` 아티팩트(Docker Desktop 가져오기용 빌드 기록)가 쌓인다.
+          # 쓰지 않으므로 만들지 않는다. 잡 요약은 `DOCKER_BUILD_SUMMARY` 라 그대로 남는다.
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
           platforms: linux/arm64

@@ -103,6 +103,9 @@ jobs:
       - name: 빌드·푸시 (다이제스트만)
         id: build
         uses: docker/build-push-action@v7
+        env:
+          # 빌드 기록 아티팩트를 만들지 않는다 — 이유는 ci.yml 의 같은 설정.
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
           platforms: ${{ matrix.platform }}
