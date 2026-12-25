@@ -16,10 +16,10 @@
 
 name: ci
 
+# main 푸시에는 돌지 않는다 — PR 에서 같은 코드를 이미 검사했고, 한 번에 NAS 러너 두 대를 40분쯤 차지한다.
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 # **최소 권한.** 명시하지 않으면 `GITHUB_TOKEN` 이 리포지토리 기본 권한을 받는다.
 # 기본값이 read-write 인 리포/조직에서는 `contents: write` 를 가진 토큰이
