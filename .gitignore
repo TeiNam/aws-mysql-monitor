@@ -3,10 +3,11 @@
 .env
 .env.local
 
-# Terraform — **`infra/` 전체를 추적하지 않는다** (공개 레포). 레이어·tfvars·lock 파일이
-# 로컬에만 있다. 클론·CI 에는 없으므로 infra 를 읽는 테스트·문서 검사는 그 부재를 견딘다.
+# Terraform — **`infra` 를 추적하지 않는다** (GitHub 에 공개 미러링된다). 정본은 비공개 저장소
+# `tei/aws-mysql-monitor-dev-infra` 이고, 로컬에서는 그 클론을 가리키는 심볼릭 링크로 둔다.
+# 클론·CI 에는 없으므로 infra 를 읽는 테스트·문서 검사는 그 부재를 견딘다.
 # ⚠ 2026-12-24 이전 커밋에는 남아 있다.
-/infra/
+/infra
 # infra/ 밖에 Terraform 파일이 생겨도 state·변수(실제 계정 ID 가 들어간다)가 커밋되지 않게 하는 안전망.
 **/.terraform/*
 *.tfstate

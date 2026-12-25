@@ -6,6 +6,13 @@
 #
 # 통합 테스트는 MySQL 이 필요하므로 서비스 컨테이너로 띄운다. 이미지는
 # `public.ecr.aws` 미러다 — Docker Hub 는 로그인을 강제하므로 CI 에서 rate limit 에 걸린다.
+#
+# Gitea Actions 용. `ubuntu-latest` 는 NAS 러너(nas-linux, nas-linux-2)의 작업 컨테이너
+# (docker.gitea.com/runner-images, CPU 2·메모리 4GB 제한)다. 호스트 docker.sock 이 넘어오므로
+# 작업 안에서 띄운 컨테이너는 **NAS 호스트의 컨테이너**다 — 이름·포트를 실행마다 다르게 쓴다.
+#
+# 이 저장소는 Gitea 가 원본이고 GitHub 는 푸시 미러다. Gitea 는 `.gitea/workflows` 만, GitHub 는
+# `.github/workflows` 만 읽는다. PR 검증은 여기서, arm64 빌드와 GHCR 발행은 GitHub 에서 한다.
 
 name: ci
 
@@ -89,6 +96,10 @@ jobs:
   #
   # 이 잡이 M1 실측 수치의 회귀를 잡는다. 파라미터가 없으면 `max_digest_length` 가
   # 1024 라 절단 테스트가 통과해 버린다 — 그래서 8.4 를 두 설정으로 띄운다.
+  #
+  # 작업이 컨테이너 안에서 돌므로 서비스는 `127.0.0.1:<호스트 포트>` 가 아니라 **서비스 이름**으로
+  # 닿는다. 테스트는 `127.0.0.1:13306` 등을 기대하므로 작업 컨테이너 안에서 socat 으로 잇는다 —
+  # 호스트 포트를 열지 않으니 러너 두 대가 동시에 돌아도 포트가 부딪히지 않는다.
   integration:
     runs-on: ubuntu-latest
     services:
@@ -97,29 +108,31 @@ jobs:
         env:
           MYSQL_ROOT_PASSWORD: dbmon-local-root
           MYSQL_DATABASE: shop
-        ports: ["13306:3306"]
         options: >-
           --health-cmd="mysqladmin ping -h127.0.0.1 -uroot -pdbmon-local-root"
           --health-interval=5s --health-timeout=5s --health-retries=20
+      # 8.4-wide 만 다이제스트 버퍼를 올린다 (M1-13 의 대조군). 기동 시점 전용 변수라
+      # mysqld 인자로 넘긴다(Gitea 서비스 컨테이너는 `cmd` 를 받는다).
       mysql84wide:
         image: public.ecr.aws/docker/library/mysql:8.4
+        cmd:
+          - --max-digest-length=4096
+          - --performance-schema-max-digest-length=4096
+          - --performance-schema-max-sql-text-length=4096
         env:
           MYSQL_ROOT_PASSWORD: dbmon-local-root
           MYSQL_DATABASE: shop
-        ports: ["13307:3306"]
         options: >-
           --health-cmd="mysqladmin ping -h127.0.0.1 -uroot -pdbmon-local-root"
           --health-interval=5s --health-timeout=5s --health-retries=20
       # 저장소 통합 테스트용. AWS 자격증명이 필요 없다.
       dynamodb:
         image: public.ecr.aws/aws-dynamodb-local/aws-dynamodb-local:latest
-        ports: ["18000:8000"]
       mysql80:
         image: public.ecr.aws/docker/library/mysql:8.0
         env:
           MYSQL_ROOT_PASSWORD: dbmon-local-root
           MYSQL_DATABASE: shop
-        ports: ["13308:3306"]
         options: >-
           --health-cmd="mysqladmin ping -h127.0.0.1 -uroot -pdbmon-local-root"
           --health-interval=5s --health-timeout=5s --health-retries=20
@@ -128,24 +141,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # 서비스 컨테이너는 커스텀 my.cnf 나 initdb 마운트를 받을 수 없다.
-      # `SET PERSIST_ONLY` 로 `mysqld-auto.cnf` 에 써 두고 재시작해서 적용한다.
-      #
-      # **`SET PERSIST` 가 아니다.** 이 셋은 전부 기동 시점에만 설정되는 읽기 전용
-      # 변수라서 `SET PERSIST` 는 즉시 적용도 시도하다가
-      # `Variable '…' is a read only variable` 로 죽는다. `PERSIST_ONLY` 는 파일에만
-      # 쓰므로 읽기 전용 변수에 쓸 수 있고, 그래서 재시작이 필요하다(바로 아래 줄).
-      - name: MySQL 설정과 시드
+      # 작업 이미지(runner-images)에는 mysql 클라이언트와 socat 이 없다.
+      - name: 서비스를 127.0.0.1 포트로 잇기
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends socat mysql-client >/dev/null
+          for pair in 13306:mysql84:3306 13307:mysql84wide:3306 13308:mysql80:3306 18000:dynamodb:8000; do
+            IFS=: read -r lport host rport <<< "$pair"
+            nohup socat "TCP-LISTEN:$lport,bind=127.0.0.1,fork,reuseaddr" "TCP:$host:$rport" >/dev/null 2>&1 &
+          done
+
+      - name: MySQL 시드
         run: |
           set -euo pipefail
           m() { mysql -h127.0.0.1 -P"$1" -uroot -pdbmon-local-root "${@:2}"; }
-
-          # 8.4-wide 만 다이제스트 버퍼를 올린다 (M1-13 의 대조군).
-          m 13307 -e "
-            SET PERSIST_ONLY max_digest_length = 4096;
-            SET PERSIST_ONLY performance_schema_max_digest_length = 4096;
-            SET PERSIST_ONLY performance_schema_max_sql_text_length = 4096;"
-          docker restart "$(docker ps --filter publish=13307 -q)"
 
           for port in 13306 13307 13308; do
             for _ in $(seq 1 40); do m "$port" -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
@@ -168,23 +178,34 @@ jobs:
       - uses: actions/checkout@v7
       - run: ./scripts/check-docs.py
 
-  # ── 컨테이너 이미지: ARM64 를 네이티브 러너에서 빌드한다 ──────────────────
+  # ── 컨테이너 이미지: NAS(x86) 에서 amd64 로 빌드한다 ──────────────────────
   #
-  # x86 러너에서 `--platform linux/arm64` 를 쓰면 QEMU 에뮬레이션으로 수십 분이 된다
-  # (aws-lc-rs 가 cmake/clang 로 풀빌드된다). ARM 러너를 쓰면 네이티브다.
+  # GitHub 에서는 arm64 러너(`ubuntu-24.04-arm`)에서 arm64 로 구웠다. Gitea 에는 arm64 리눅스
+  # 러너가 없고, x86 에서 `--platform linux/arm64` 를 쓰면 QEMU 에뮬레이션으로 수십 분이 된다
+  # (aws-lc-rs 가 cmake/clang 로 풀빌드된다 — NAS 에는 binfmt 도 등록돼 있지 않다).
+  # 그래서 검증은 amd64 로 한다 — Dockerfile·빌드·스모크는 아키텍처와 무관하게 깨진다.
+  # arm64 고유의 깨짐은 미러된 브랜치에서 GitHub 의 `image-arm64.yml` 이 잡는다.
   # **이 잡은 발행하지 않는다** (`push: false`). 머지 전에 Dockerfile·빌드가 깨졌는지 보는
-  # 안전장치다. 발행은 `release.yml` 이 `main` 푸시에서만 한다.
+  # 안전장치다. 발행은 GitHub 의 `release.yml` 이 `main` 푸시에서만 한다.
   #
   # # 이미지에 영향 없는 변경에는 돌지 않는다
   #
-  # 8분짜리 잡이다(arm64 러너 + `aws-lc-rs`). 문서만 바꾼 PR 이 그 값을 낼 이유가 없고,
+  # 오래 걸리는 잡이다(`aws-lc-rs` 풀빌드, GitHub arm64 러너에서 8분). 문서만 바꾼 PR 이 그 값을 낼 이유가 없고,
   # 실제로 문서 PR 네 개가 연속으로 그 값을 냈다 — 그중 하나는 무관한 레지스트리 레이트
   # 리밋(`public.ecr.aws` 429)으로 실패해 재실행까지 했다.
   #
   # **판단이 안 되면 돈다.** 첫 푸시·강제 푸시·얕은 히스토리에서 비교 기준을 못 잡으면
   # 빌드하는 쪽이 안전하다 — 건너뛴 채로 깨진 Dockerfile 이 main 에 들어가는 것보다 낫다.
   image:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-latest
+    # 빌더 이름이 저장소마다 하나라 같은 저장소의 빌드가 러너 두 대에서 겹치지 않게 한다
+    concurrency:
+      group: build-aws-mysql-monitor
+      cancel-in-progress: false
+    env:
+      # NAS 호스트 docker 에 올라가므로 실행마다 다른 이름을 쓴다
+      SMOKE_IMAGE: dbmon-ci:${{ github.run_id }}
+      SMOKE_NAME: dbmon-smoke-${{ github.run_id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -207,14 +228,23 @@ jobs:
           echo "변경 파일:"; echo "$changed" | sed 's/^/  /'
           # 이미지 내용을 정하는 것만 본다. `docs/`·`README*`·`infra/`·`.claude/` 는 아니다.
           # **워크플로 자체도 넣는다** — 이 판정을 바꿀 때 그 판정이 실제로 도는지 봐야 한다.
-          if echo "$changed" | grep -qE '^(Dockerfile|\.dockerignore|Cargo\.(toml|lock)|crates/|web/|rust-toolchain|\.github/workflows/)'; then
+          if echo "$changed" | grep -qE '^(Dockerfile|\.dockerignore|Cargo\.(toml|lock)|crates/|web/|rust-toolchain|\.gitea/workflows/)'; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           else
             echo "이미지에 영향 없음 — 건너뛴다"
             echo "build=false" >> "$GITHUB_OUTPUT"
           fi
+      # NAS 를 다른 앱과 나눠 쓰므로 빌더 컨테이너에 CPU 2개·메모리 4GB 상한을 건다.
+      # keep-state: 빌더를 지워도 BuildKit 상태 볼륨(레이어·캐시 마운트)을 남겨 다음 빌드가 다시 쓴다
       - uses: docker/setup-buildx-action@v4
         if: steps.scope.outputs.build == 'true'
+        with:
+          name: aws-mysql-monitor-builder
+          keep-state: true
+          driver-opts: |
+            cpu-quota=200000
+            cpu-period=100000
+            memory=4g
       - name: 빌드
         if: steps.scope.outputs.build == 'true'
         uses: docker/build-push-action@v7
@@ -224,31 +254,35 @@ jobs:
           DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
-          platforms: linux/arm64
+          platforms: linux/amd64
           push: false
           load: true
-          tags: dbmon:ci
-          # 러너 간 캐시. 없으면 매번 aws-lc-rs 풀빌드다.
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ${{ env.SMOKE_IMAGE }}
+          # 캐시는 keep-state 빌더 볼륨이 맡는다(type=gha 는 쓰지 않는다).
+      # 헬스 상태는 이미지 HEALTHCHECK 로 본다 — 포트를 열 필요가 없다(호스트 포트 충돌 방지).
       - name: 스모크 — 헬스체크와 SIGTERM 반응
         if: steps.scope.outputs.build == 'true'
         run: |
           set -euo pipefail
-          docker run --rm dbmon:ci --version
-          docker run -d --name smoke -p 18080:8080 \
+          docker run --rm "$SMOKE_IMAGE" --version
+          docker run -d --name "$SMOKE_NAME" \
             -e DBMON__DEPLOYMENT_ENV=prd -e DBMON__AWS__REGION=ap-northeast-2 \
             -e DBMON__AWS__ACCOUNT_ID=000000000000 \
             -e DBMON__STORAGE__DATA_TABLE=d -e DBMON__STORAGE__CONFIG_TABLE=c \
             -e DBMON__HTTP__DEREGISTRATION_WAIT_SECS=0 \
-            dbmon:ci serve
+            "$SMOKE_IMAGE" serve
           for _ in $(seq 1 20); do
-            [ "$(docker inspect smoke --format '{{.State.Health.Status}}')" = healthy ] && break
+            [ "$(docker inspect "$SMOKE_NAME" --format '{{.State.Health.Status}}')" = healthy ] && break
             sleep 2
           done
-          test "$(docker inspect smoke --format '{{.State.Health.Status}}')" = healthy
+          test "$(docker inspect "$SMOKE_NAME" --format '{{.State.Health.Status}}')" = healthy
           # PID 1 이 dbmon 이면 SIGTERM 이 바로 전달되어 즉시 멈춘다.
           start=$(date +%s)
-          docker stop -t 60 smoke >/dev/null
+          docker stop -t 60 "$SMOKE_NAME" >/dev/null
           test $(( $(date +%s) - start )) -lt 10
-          docker rm -f smoke >/dev/null
+      # 실패해도 NAS 호스트에 컨테이너·이미지를 남기지 않는다
+      - name: 스모크 정리
+        if: always() && steps.scope.outputs.build == 'true'
+        run: |
+          docker rm -f "$SMOKE_NAME" >/dev/null 2>&1 || true
+          docker rmi "$SMOKE_IMAGE" >/dev/null 2>&1 || true

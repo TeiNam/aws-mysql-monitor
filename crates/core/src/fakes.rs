@@ -635,121 +635,6 @@ impl crate::ports::PauseStore for FakePauseStore {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ports::COLLECT_LEADER_KEY;
-
-    #[test]
-    fn fake_clock_is_shared_and_advances() {
-        let c = FakeClock::new(1_000);
-        let c2 = c.clone();
-        c.advance(500);
-        assert_eq!(c2.now_ms(), 1_500);
-        c2.set(9);
-        assert_eq!(c.now_ms(), 9);
-    }
-
-    #[tokio::test]
-    async fn lease_is_exclusive_until_expiry() {
-        let store = FakeLeaseStore::new();
-        let a = store
-            .try_acquire(COLLECT_LEADER_KEY, "worker-a", 0)
-            .await
-            .unwrap();
-        assert!(a.is_some(), "빈 리스는 획득 가능");
-        assert!(
-            store
-                .try_acquire(COLLECT_LEADER_KEY, "worker-b", 0)
-                .await
-                .unwrap()
-                .is_none(),
-            "만료 전에는 두 번째 워커가 획득하지 못한다 — 이게 F1 방어의 기반이다"
-        );
-
-        // TTL 이 지나면 인수 가능하고 epoch 가 올라간다.
-        let b = store
-            .try_acquire(COLLECT_LEADER_KEY, "worker-b", LEASE_TTL_MS + 1)
-            .await
-            .unwrap()
-            .expect("만료 후에는 획득 가능");
-        assert_eq!(b.epoch, 2, "epoch 는 획득마다 증가한다 (펜싱 토큰 기반)");
-    }
-
-    #[tokio::test]
-    async fn renew_fails_after_being_taken_over() {
-        let store = FakeLeaseStore::new();
-        let old = store
-            .try_acquire("SHARD#01", "a", 0)
-            .await
-            .unwrap()
-            .unwrap();
-        let _new = store
-            .try_acquire("SHARD#01", "b", LEASE_TTL_MS + 1)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            store.renew(&old, LEASE_TTL_MS + 2).await.unwrap().is_none(),
-            "이전 소유자의 갱신은 실패해야 한다 — 실패하면 그 샤드를 포기한다"
-        );
-    }
-
-    #[tokio::test]
-    async fn release_only_affects_own_lease() {
-        let store = FakeLeaseStore::new();
-        let a = store
-            .try_acquire("SHARD#02", "a", 0)
-            .await
-            .unwrap()
-            .unwrap();
-        let stale = Lease {
-            owner: "c".into(),
-            ..a.clone()
-        };
-        store.release(&stale).await.unwrap();
-        assert_eq!(
-            store.list("SHARD#").await.unwrap().len(),
-            1,
-            "남의 리스를 지우면 안 된다"
-        );
-        store.release(&a).await.unwrap();
-        assert!(store.list("SHARD#").await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn partial_rollup_failure_returns_leftovers() {
-        use crate::digest::DigestDelta;
-        use crate::rollup::{HourAccumulator, RollupConfig};
-
-        let store = FakeDigestStore::new();
-        let inst = InstanceId::new("123456789012", "ap-northeast-2", "t").unwrap();
-        let mut acc = HourAccumulator::new(crate::HourBucket::from_epoch_ms(0), 1);
-        for i in 0..5 {
-            acc.add(
-                &format!("d{i}"),
-                None,
-                &DigestDelta {
-                    exec_count: 1,
-                    total_time_ms: 1_000,
-                    ..Default::default()
-                },
-                0,
-                false,
-            );
-        }
-        let rows = acc.build_rows(RollupConfig::default());
-        store.accept_only(2);
-        let leftover = store.put_rollups(&inst, &rows).await.unwrap();
-        assert_eq!(
-            leftover.len(),
-            rows.len() - 2,
-            "남은 항목을 반환해 재시도할 수 있어야 한다"
-        );
-        assert_eq!(store.rollup_count(), 2);
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // TargetDb
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1042,5 +927,120 @@ impl TargetDb for FakeTargetDb {
 
     async fn target_sql_mode(&self) -> Result<String> {
         Ok(self.sql_mode.lock().unwrap().clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::COLLECT_LEADER_KEY;
+
+    #[test]
+    fn fake_clock_is_shared_and_advances() {
+        let c = FakeClock::new(1_000);
+        let c2 = c.clone();
+        c.advance(500);
+        assert_eq!(c2.now_ms(), 1_500);
+        c2.set(9);
+        assert_eq!(c.now_ms(), 9);
+    }
+
+    #[tokio::test]
+    async fn lease_is_exclusive_until_expiry() {
+        let store = FakeLeaseStore::new();
+        let a = store
+            .try_acquire(COLLECT_LEADER_KEY, "worker-a", 0)
+            .await
+            .unwrap();
+        assert!(a.is_some(), "빈 리스는 획득 가능");
+        assert!(
+            store
+                .try_acquire(COLLECT_LEADER_KEY, "worker-b", 0)
+                .await
+                .unwrap()
+                .is_none(),
+            "만료 전에는 두 번째 워커가 획득하지 못한다 — 이게 F1 방어의 기반이다"
+        );
+
+        // TTL 이 지나면 인수 가능하고 epoch 가 올라간다.
+        let b = store
+            .try_acquire(COLLECT_LEADER_KEY, "worker-b", LEASE_TTL_MS + 1)
+            .await
+            .unwrap()
+            .expect("만료 후에는 획득 가능");
+        assert_eq!(b.epoch, 2, "epoch 는 획득마다 증가한다 (펜싱 토큰 기반)");
+    }
+
+    #[tokio::test]
+    async fn renew_fails_after_being_taken_over() {
+        let store = FakeLeaseStore::new();
+        let old = store
+            .try_acquire("SHARD#01", "a", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let _new = store
+            .try_acquire("SHARD#01", "b", LEASE_TTL_MS + 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            store.renew(&old, LEASE_TTL_MS + 2).await.unwrap().is_none(),
+            "이전 소유자의 갱신은 실패해야 한다 — 실패하면 그 샤드를 포기한다"
+        );
+    }
+
+    #[tokio::test]
+    async fn release_only_affects_own_lease() {
+        let store = FakeLeaseStore::new();
+        let a = store
+            .try_acquire("SHARD#02", "a", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let stale = Lease {
+            owner: "c".into(),
+            ..a.clone()
+        };
+        store.release(&stale).await.unwrap();
+        assert_eq!(
+            store.list("SHARD#").await.unwrap().len(),
+            1,
+            "남의 리스를 지우면 안 된다"
+        );
+        store.release(&a).await.unwrap();
+        assert!(store.list("SHARD#").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_rollup_failure_returns_leftovers() {
+        use crate::digest::DigestDelta;
+        use crate::rollup::{HourAccumulator, RollupConfig};
+
+        let store = FakeDigestStore::new();
+        let inst = InstanceId::new("123456789012", "ap-northeast-2", "t").unwrap();
+        let mut acc = HourAccumulator::new(crate::HourBucket::from_epoch_ms(0), 1);
+        for i in 0..5 {
+            acc.add(
+                &format!("d{i}"),
+                None,
+                &DigestDelta {
+                    exec_count: 1,
+                    total_time_ms: 1_000,
+                    ..Default::default()
+                },
+                0,
+                false,
+            );
+        }
+        let rows = acc.build_rows(RollupConfig::default());
+        store.accept_only(2);
+        let leftover = store.put_rollups(&inst, &rows).await.unwrap();
+        assert_eq!(
+            leftover.len(),
+            rows.len() - 2,
+            "남은 항목을 반환해 재시도할 수 있어야 한다"
+        );
+        assert_eq!(store.rollup_count(), 2);
     }
 }
