@@ -332,6 +332,8 @@ fn build_context(
         statement_type: format!("{:?}", record.statement_type).to_lowercase(),
         schema_name: record.schema_name.clone(),
         plan_json: record.plan.normalized_json.clone(),
+        // 150KB 를 넘는 플랜은 토큰이 수만 개다 — 빼고 그 사실을 권고에 적는다.
+        plan_omitted: record.plan.normalized_json.is_none() && record.plan.s3_key.is_some(),
         plan_tree: record.plan.tree_text.clone(),
         duration_ms: record.duration_ms,
         rows_examined: record.stats.rows_examined,

@@ -143,6 +143,17 @@ pub trait SlowQueryStore: Send + Sync {
     ) -> Result<bool>;
 }
 
+/// DynamoDB 항목에 담기에 너무 큰 실행계획 본문의 저장소 (S3).
+///
+/// 레코드에는 키([`crate::slow_query::plan_blob_key`])만 남는다. 본문은 **마스킹이 끝난**
+/// 플랜 JSON 이다 — 원문을 여기 넣으면 DynamoDB 에서 지킨 마스킹이 S3 에서 깨진다.
+#[async_trait]
+pub trait PlanBlobStore: Send + Sync {
+    async fn put(&self, key: &str, json: &str) -> Result<()>;
+    /// 없으면 `None` 이다 — 수명주기 규칙이 레코드보다 먼저 지웠을 수 있다.
+    async fn get(&self, key: &str) -> Result<Option<String>>;
+}
+
 /// 다이제스트 롤업 저장.
 #[async_trait]
 pub trait DigestStore: Send + Sync {

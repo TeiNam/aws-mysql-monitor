@@ -501,12 +501,12 @@ fn merge_plan(a: &PlanBundle, b: &PlanBundle) -> PlanBundle {
         }
     }
     referenced_tables.sort();
+    // **본문은 한쪽에서 통째로 가져온다.** 필드별로 채우면 한쪽의 S3 키와 다른 쪽의 인라인
+    // JSON 이 함께 남고, 읽는 쪽은 우선순위가 낮은 플랜을 보여주게 된다.
+    let body = if p.has_plan() { p } else { s };
     PlanBundle {
-        normalized_json: p
-            .normalized_json
-            .clone()
-            .or_else(|| s.normalized_json.clone()),
-        s3_key: p.s3_key.clone().or_else(|| s.s3_key.clone()),
+        normalized_json: body.normalized_json.clone(),
+        s3_key: body.s3_key.clone(),
         format_version: p
             .format_version
             .clone()
@@ -1102,6 +1102,24 @@ mod tests {
             abandoned_reason: None,
             long_running: false,
             lock_wait: None,
+        }
+    }
+
+    /// 본문의 출처가 섞이지 않는다 — S3 키를 가진 우선 플랜에 다른 쪽의 인라인 JSON 이
+    /// 붙으면 화면은 우선순위가 낮은 플랜을 보여준다.
+    #[test]
+    fn a_plan_body_comes_from_one_side_only() {
+        let mut offloaded = base();
+        offloaded.plan.source = PlanSource::ForConnection;
+        offloaded.plan.s3_key = Some("ttl35/x.json".into());
+        let mut inline = base();
+        inline.plan.source = PlanSource::Rerun;
+        inline.plan.normalized_json = Some("{}".into());
+
+        for (a, b) in [(&offloaded, &inline), (&inline, &offloaded)] {
+            let m = merge(a, b);
+            assert_eq!(m.plan.s3_key.as_deref(), Some("ttl35/x.json"));
+            assert_eq!(m.plan.normalized_json, None);
         }
     }
 

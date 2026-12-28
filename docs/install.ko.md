@@ -94,10 +94,11 @@ docker run --rm dbmon:dev --version
 
 둘 다 PITR 을 권한다.
 
-**S3 오프로드는 없다.** 계획은 레코드에 인라인으로 저장된다. 마스킹된 JSON 이 150KB 를
-넘으면 `too_large:<n>KB` 사유와 함께 계획만 버리고 레코드는 남긴다 — 계획이 크다는 이유로
-슬로우 쿼리 자체를 잃는 쪽이 훨씬 나쁘다. (`storage.plan_bucket` 설정이 있었지만 읽는
-코드가 없어 지웠다. 오프로드는 로드맵에 있다.)
+**버킷을 주면 큰 계획은 S3 로 간다.** 계획은 레코드에 인라인으로 저장된다. 마스킹된 JSON 이
+150KB 를 넘으면 `storage.plan_bucket` 에 쓰고 레코드에는 키만 남긴다. API 가 읽어서 돌려주므로
+화면은 달라지지 않는다. 버킷이 없거나 8MB 를 넘으면 `too_large:<n>KB` 사유와 함께 계획만 버리고
+레코드는 남긴다 — 계획이 크다는 이유로 슬로우 쿼리 자체를 잃는 쪽이 훨씬 나쁘다. AI 튜닝은
+S3 로 간 계획을 모델에 보내지 않고, 그 사실을 권고에 적는다.
 
 ### CLI 로 만들기
 
@@ -183,6 +184,52 @@ done
 aws dynamodb describe-table --table-name "dbmon-data-$ENV" \
   --query 'Table.[TableStatus,KeySchema,GlobalSecondaryIndexes[].IndexName]' --output json
 ```
+
+**계획 버킷 (선택)** — 비공개이고, VPC 의 S3 게이트웨이 엔드포인트로만 닿는다.
+
+```bash
+PLAN_BUCKET="dbmon-plans-$ENV-$ACCOUNT"
+VPC_ID=vpc-0123456789abcdef0      # 태스크가 도는 VPC
+VPCE_ID=$(aws ec2 describe-vpc-endpoints \
+  --filters "Name=vpc-id,Values=$VPC_ID" "Name=service-name,Values=com.amazonaws.$AWS_REGION.s3" \
+            "Name=vpc-endpoint-type,Values=Gateway" \
+  --query 'VpcEndpoints[0].VpcEndpointId' --output text)
+echo "$VPCE_ID"                   # `None` 이면 S3 게이트웨이 엔드포인트가 없다: 먼저 만든다
+
+aws s3api create-bucket --bucket "$PLAN_BUCKET" \
+  --create-bucket-configuration "LocationConstraint=$AWS_REGION" \
+  --object-ownership BucketOwnerEnforced
+aws s3api put-public-access-block --bucket "$PLAN_BUCKET" --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+aws s3api put-bucket-encryption --bucket "$PLAN_BUCKET" --server-side-encryption-configuration \
+  "{\"Rules\":[{\"ApplyServerSideEncryptionByDefault\":{\"SSEAlgorithm\":\"aws:kms\",\"KMSMasterKeyID\":\"$KEY_ARN\"},\"BucketKeyEnabled\":true}]}"
+aws s3api put-bucket-lifecycle-configuration --bucket "$PLAN_BUCKET" --lifecycle-configuration \
+  '{"Rules":[{"ID":"ttl35","Status":"Enabled","Filter":{"Prefix":"ttl35/"},"Expiration":{"Days":40}}]}'
+
+cat > /tmp/plan-bucket.json <<JSON
+{ "Version": "2012-10-17", "Statement": [
+  { "Sid": "DenyObjectAccessOutsideVpce", "Effect": "Deny", "Principal": "*",
+    "Action": ["s3:GetObject","s3:PutObject","s3:DeleteObject"],
+    "Resource": "arn:aws:s3:::$PLAN_BUCKET/*",
+    "Condition": { "StringNotEquals": { "aws:SourceVpce": "$VPCE_ID" }}},
+  { "Sid": "DenyInsecureTransport", "Effect": "Deny", "Principal": "*", "Action": "s3:*",
+    "Resource": ["arn:aws:s3:::$PLAN_BUCKET","arn:aws:s3:::$PLAN_BUCKET/*"],
+    "Condition": { "Bool": { "aws:SecureTransport": "false" }}}
+]}
+JSON
+aws s3api put-bucket-policy --bucket "$PLAN_BUCKET" --policy file:///tmp/plan-bucket.json
+
+# VPC 밖에서 실행한다: AccessDenied 로 실패해야 한다
+echo '{}' | aws s3 cp - "s3://$PLAN_BUCKET/ttl35/_outside.json"
+```
+
+> ⚠ **태스크 서브넷의 라우트 테이블이 그 엔드포인트와 연결돼 있어야 한다.** 아니면 요청이 NAT 로
+> 나가 `aws:SourceVpce` 가 비고, IAM 이 맞아도 S3 가 `AccessDenied` 를 준다. 앱은 기동할 때 확인용
+> 객체를 한 번 써 보고, 안 되면 오류 로그를 남긴다.
+
+`us-east-1` 에서는 `--create-bucket-configuration` 을 뺀다. 40일은 항목 TTL 35일보다 길어야 한다 —
+짧으면 레코드가 지워진 객체를 가리킨다. 정책은 객체 접근만 막으므로 버킷 설정은 VPC 밖에서도
+관리할 수 있다. 콘솔에서 계획 객체를 여는 것은 되지 않는다.
 
 
 ## 3. IAM — 태스크 롤
@@ -298,6 +345,16 @@ aws dynamodb describe-table --table-name "dbmon-data-$ENV" \
 `슬로우로그 원천이 없다 … (장애가 아니다)` 를 라운드당 한 번 info 로 남기고 계속 간다 —
 그룹이 없는 것은 환경의 사실이지 장애가 아니다.
 
+```json
+{ "Sid": "EnhancedMonitoringRead", "Effect": "Allow", "Action": ["logs:GetLogEvents"],
+  "Resource": ["arn:aws:logs:*:123456789012:log-group:RDSOSMetrics:log-stream:*"] }
+```
+
+**OS 지표** 탭(프로세스별 CPU, 디스크 지연, 스왑)이 쓴다. Enhanced Monitoring 이 켜진 인스턴스
+(`MonitoringInterval` > 0)에서만 나온다 — 앱은 탐색 때 이 설정을 읽기만 하고 바꾸지 않는다. 로그는
+탭이 열려 있을 때만 읽는다. 한 번에 12MB 나 15초에서 멈추므로 1초 주기면 최근 25분 정도이고, 어디까지
+읽었는지 탭이 알려 준다. 이 권한이 없으면 그 탭만 실패하고 수집에는 영향이 없다.
+
 ### 3.5 멀티 리전
 
 **추가 IAM 은 없다.** 같은 태스크 롤이 모든 리전에서 동작하고, 앱이 리전별 클라이언트를
@@ -316,7 +373,7 @@ IAM 인증 토큰 공급자와 CloudWatch Logs 클라이언트는 `aws.target_re
 수집은 "이 인스턴스에 쓸 인증 공급자가 없다" 로 멈추며 슬로우로그는 클라이언트가 없다.
 **수집할 리전은 두 곳에 모두 넣고**, 파일에 추가했으면 재시작한다. CloudWatch 지표
 클라이언트만 예외다 — `(계정, 리전)` 별로 지연 생성되므로 설정에만 있는 리전도 플릿
-메트릭은 나온다.
+메트릭과 OS 지표는 나온다.
 
 리전별로 읽는 것은 그 리전에 있어야 한다. 슬로우로그 그룹은 리전 자원이고, CloudWatch
 지표는 인스턴스가 있는 리전에 있다(그래서 앱이 CloudWatch 클라이언트를 `(계정, 리전)`
@@ -348,7 +405,9 @@ mgmt 계정 태스크 롤:
   "Statement": [{ "Effect": "Allow",
     "Action": ["rds:DescribeDBInstances","rds:DescribeDBClusters","rds:ListTagsForResource",
                "cloudwatch:GetMetricData"],
-    "Resource": "*" }] }
+    "Resource": "*" },
+  { "Effect": "Allow", "Action": ["logs:GetLogEvents"],
+    "Resource": "arn:aws:logs:*:111122223333:log-group:RDSOSMetrics:log-stream:*" }] }
 ```
 
 **목록 조회는 API 다 — 네트워크 경로가 필요 없다.** VPC 피어링·TGW 는 그 **다음**
@@ -363,6 +422,7 @@ mgmt 계정 태스크 롤:
 |---|---|---|
 | 탐색 (`rds:Describe*`) | **된다** (역할을 맡는다) | — |
 | CloudWatch 메트릭 | **된다** (역할을 맡는다) | — |
+| OS 지표 (`logs:GetLogEvents`) | **된다** (역할을 맡는다) | — |
 | IAM DB 인증 (`rds-db:connect`) | 거부 | mgmt 로 서명한 토큰이 대상 DB 에 가서 "DB 계정이 없다" 로 실패한다 |
 | 슬로우로그 (`logs:FilterLogEvents`) | 거부 | 그룹 이름에 계정이 없으므로 mgmt 계정의 같은 이름 인스턴스를 읽고 **그 SQL 을 대상 인스턴스의 것으로 저장한다** |
 
@@ -487,6 +547,22 @@ aws iam put-role-policy --role-name "dbmon-$ENV-ecs-task" \
   --policy-name dbmon-storage --policy-document file:///tmp/storage.json
 ```
 
+**태스크 역할 — 계획 버킷.** §2 에서 버킷을 만들었을 때만.
+
+```bash
+cat > /tmp/plans.json <<JSON
+{ "Version": "2012-10-17", "Statement": [
+  { "Sid": "PlanBlobs", "Effect": "Allow", "Action": ["s3:GetObject","s3:PutObject"],
+    "Resource": "arn:aws:s3:::$PLAN_BUCKET/ttl35/*" },
+  { "Sid": "PlanBlobsKms", "Effect": "Allow",
+    "Action": ["kms:Decrypt","kms:GenerateDataKey"], "Resource": "$KEY_ARN",
+    "Condition": { "StringEquals": { "kms:ViaService": "s3.$AWS_REGION.amazonaws.com" }}}
+]}
+JSON
+aws iam put-role-policy --role-name "dbmon-$ENV-ecs-task" \
+  --policy-name dbmon-plans --policy-document file:///tmp/plans.json
+```
+
 **태스크 역할 — 탐색·지표·슬로우로그**(§3.2·§3.4). `cluster` 형태를 빼면 Aurora 가 조용히
 안 돈다.
 
@@ -509,7 +585,9 @@ cat > /tmp/discovery.json <<JSON
       "arn:aws:logs:$AWS_REGION:$ACCOUNT:log-group:/aws/rds/instance/*/slowquery",
       "arn:aws:logs:$AWS_REGION:$ACCOUNT:log-group:/aws/rds/instance/*/slowquery:*",
       "arn:aws:logs:$AWS_REGION:$ACCOUNT:log-group:/aws/rds/cluster/*/slowquery",
-      "arn:aws:logs:$AWS_REGION:$ACCOUNT:log-group:/aws/rds/cluster/*/slowquery:*"] }
+      "arn:aws:logs:$AWS_REGION:$ACCOUNT:log-group:/aws/rds/cluster/*/slowquery:*"] },
+  { "Sid": "EnhancedMonitoringRead", "Effect": "Allow", "Action": ["logs:GetLogEvents"],
+    "Resource": ["arn:aws:logs:*:$ACCOUNT:log-group:RDSOSMetrics:log-stream:*"] }
 ]}
 JSON
 aws iam put-role-policy --role-name "dbmon-$ENV-ecs-task" \
@@ -585,7 +663,7 @@ aws iam simulate-principal-policy --policy-source-arn "$ROLE" \
 | 방향 | 규칙 |
 |---|---|
 | 태스크 → RDS | DB 보안그룹에 **태스크 보안그룹 출처로 TCP 3306** 허용(CIDR 아님). 보안그룹 참조는 IP 가 바뀌어도 살아 있다. |
-| 태스크 → AWS API | NAT 게이트웨이, 또는 인터페이스 VPC 엔드포인트: `dynamodb`(게이트웨이), `rds`, `monitoring`, `logs`, `secretsmanager`, `bedrock-runtime`, `sts`, `ecr.api`, `ecr.dkr`, 그리고 **S3 게이트웨이 엔드포인트**(ECR 이 이미지 레이어를 S3 에 두기 때문이다 — 앱 자체는 S3 를 쓰지 않는다). 엔드포인트는 NAT 데이터 요금을 없애고 트래픽을 인터넷에서 뺀다. |
+| 태스크 → AWS API | NAT 게이트웨이, 또는 인터페이스 VPC 엔드포인트: `dynamodb`(게이트웨이), `rds`, `monitoring`, `logs`, `secretsmanager`, `bedrock-runtime`, `sts`, `ecr.api`, `ecr.dkr`, 그리고 **S3 게이트웨이 엔드포인트**(ECR 이 이미지 레이어를 S3 에 두고, §2 의 계획 버킷은 이 경로만 받는다). 엔드포인트는 NAT 데이터 요금을 없애고 트래픽을 인터넷에서 뺀다. |
 | ALB → 태스크 | 타깃 그룹 8080, 헬스체크 경로 **`/readyz`**. |
 | 태스크 인바운드 | ALB 보안그룹, **또는** ALB 없이 쓸 때는 관리자·VPN 보안그룹. 그 밖은 없다. |
 
@@ -724,6 +802,7 @@ aws ec2 describe-security-groups --group-ids "$SG" \
 
 | 키 | 기본 | 뜻 |
 |---|---|---|
+| `storage.plan_bucket` | *(비어 있음)* | 150KB 를 넘는 계획을 둘 S3 버킷 **이름** (§2). 비우면 그 계획은 버린다. |
 | `role` | `all` | `all`/`api`/`collector`/`control`. 확장할 때 쪼갠다. |
 | `http.bind`, `http.port` | `0.0.0.0`, `8080` | |
 | `http.shutdown_grace_secs` | `45` | ECS `stopTimeout` 보다 작아야 한다. |

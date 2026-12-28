@@ -20,6 +20,7 @@ pub mod locks;
 pub mod metrics;
 pub mod mysql;
 pub mod orphan;
+pub mod os_metrics;
 pub mod settings_state;
 pub mod shutdown;
 pub mod slowlog;

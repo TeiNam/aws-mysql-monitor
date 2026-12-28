@@ -5,6 +5,7 @@ import { useInstances } from "../hooks/useInstances";
 import { Card } from "../components/Card";
 import { LocksPanel } from "../components/LocksPanel";
 import { ErrorNotice, Note, Pending } from "../components/Notices";
+import { OsMetricsPanel } from "../components/OsMetricsPanel";
 import { PageHeader } from "../components/PageHeader";
 import { EnvChip } from "../components/Shell";
 import { Sparkline } from "../components/Sparkline";
@@ -32,9 +33,16 @@ const RANGES = [
  */
 const TABS = [
   { id: "metrics", label: "메트릭" },
+  { id: "os", label: "OS 지표" },
   { id: "locks", label: "락·트랜잭션" },
 ] as const;
 type Tab = (typeof TABS)[number]["id"];
+
+const SUBTITLES: Record<Tab, string> = {
+  metrics: "= CloudWatch 전체 메트릭 =",
+  os: "= OS 지표 (Enhanced Monitoring) =",
+  locks: "= 락·트랜잭션 (대상 DB 직접 조회) =",
+};
 
 /**
  * 인스턴스 하나의 CloudWatch 메트릭 전체.
@@ -54,7 +62,7 @@ export function InstanceMetricsPage() {
   const [params, setParams] = useSearchParams();
   const selected = params.get("instance") ?? "";
   const rangeMs = Number.parseInt(params.get("range") ?? "", 10) || RANGES[1].ms;
-  const tab: Tab = params.get("tab") === "locks" ? "locks" : "metrics";
+  const tab: Tab = TABS.find((t) => t.id === params.get("tab"))?.id ?? "metrics";
 
   // **머리말의 리전 범위가 적용된 목록**이다(`useInstances`). 화면마다 직접
   // 조회하면 리전 필터를 한 곳만 빠뜨려도 그 화면에서 범위 밖이 보인다.
@@ -75,7 +83,7 @@ export function InstanceMetricsPage() {
   const metrics = useQuery({
     queryKey: queryKeys.instanceMetrics(picked ?? "", rangeMs),
     queryFn: ({ signal }) => fetchInstanceMetrics(picked ?? "", rangeMs, signal),
-    // **락 탭에서는 묻지 않는다** — CloudWatch 는 요청 수로 과금된다.
+    // **다른 탭에서는 묻지 않는다** — CloudWatch 는 요청 수로 과금된다.
     enabled: picked !== undefined && tab === "metrics",
     // 서버가 60초 창으로 캐시한다 — 그보다 자주 물어도 CloudWatch 를 다시 때리지 않는다.
     refetchInterval: 60_000,
@@ -92,7 +100,7 @@ export function InstanceMetricsPage() {
     <div className="space-y-6">
       <PageHeader
         title="Instance Detail"
-        subtitle={tab === "locks" ? "= 락·트랜잭션 (대상 DB 직접 조회) =" : "= CloudWatch 전체 메트릭 ="}
+        subtitle={SUBTITLES[tab]}
       />
 
       <Card
@@ -119,7 +127,7 @@ export function InstanceMetricsPage() {
                 ))}
               </select>
             </label>
-            {tab === "locks" ? null : (
+            {tab !== "metrics" ? null : (
               <label className={LABEL}>
                 <Clock className="h-4 w-4 text-gray-500" />
                 <select
@@ -139,7 +147,7 @@ export function InstanceMetricsPage() {
           </>
         }
         note={
-          tab === "locks" ? undefined : metrics.data === undefined ? (
+          tab !== "metrics" ? undefined : metrics.data === undefined ? (
             <>엔진에 맞는 메트릭만 조회한다 — 없는 메트릭은 요청하지 않는다(빈 값에도 과금된다).</>
           ) : (
             <>
@@ -202,9 +210,11 @@ export function InstanceMetricsPage() {
               주소로 지정한 인스턴스가 목록에 없다 — 삭제됐거나 환경 스코프 밖이다.{" "}
               <strong>다른 인스턴스의 메트릭을 대신 보여주지 않는다.</strong>
             </Note>
-          ) : tab === "locks" ? (
+          ) : tab !== "metrics" ? (
             picked === undefined ? (
               <Pending label="인스턴스 목록을 불러오는 중…" />
+            ) : tab === "os" ? (
+              <OsMetricsPanel instanceId={picked} />
             ) : (
               <LocksPanel instanceId={picked} />
             )

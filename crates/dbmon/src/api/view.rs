@@ -219,8 +219,8 @@ pub struct PlanView {
     pub normalized_json: Option<String>,
     pub tree_text: Option<String>,
     pub format_version: Option<String>,
-    /// 300KB 초과로 S3 에 오프로드된 경우의 키. **본문은 여기 없다** —
-    /// 조회 경로가 아직 없으므로 화면이 그 사실을 말해야 한다.
+    /// 150KB 초과로 S3 에 오프로드된 경우의 키. 본문은 API 가 읽어 `normalized_json` 에
+    /// 채운다 — 채우지 못했으면 `error` 에 사유가 있다.
     pub s3_key: Option<String>,
     pub fingerprint: Option<String>,
     /// **별칭을 푼 실제 테이블**이다 ([`dbmon_core::tuning::resolved_tables`]).

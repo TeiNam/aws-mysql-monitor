@@ -182,7 +182,7 @@ export interface PlanView {
   normalized_json: string | null;
   tree_text: string | null;
   format_version: string | null;
-  /** 300KB 초과로 S3 에 오프로드된 키. **본문 조회 경로는 아직 없다.** */
+  /** 150KB 초과로 S3 에 오프로드된 키. 본문은 서버가 읽어 `normalized_json` 에 채운다. */
   s3_key: string | null;
   fingerprint: string | null;
   referenced_tables: string[];
@@ -206,6 +206,8 @@ export interface InstanceView {
   instance_class: string | null;
   /** 할당 스토리지(GiB). **RDS 전용, Aurora 는 `null`.** 스토리지 위험도의 분모다. */
   allocated_storage_gb: number | null;
+  /** Enhanced Monitoring 주기(초). `0` 은 꺼짐, `null` 은 아직 탐색 전. */
+  monitoring_interval_secs: number | null;
   cluster_id: string | null;
   is_cluster_writer: boolean;
   iam_auth_enabled: boolean;
@@ -568,6 +570,62 @@ export interface InstanceMetricsResponse {
   period_adjusted: boolean;
   from_ms: number;
   to_ms: number;
+}
+
+/** OS 지표 계열 하나. `values` 는 응답의 `timestamps_ms` 와 길이가 같다. */
+export interface OsSeries {
+  group: string;
+  name: string;
+  label: string;
+  unit: string;
+  values: (number | null)[];
+}
+
+export interface OsProcess {
+  name: string;
+  /** `null` 이면 AWS 가 묶어 준 합계 행이다. */
+  id: number | null;
+  tgid: number | null;
+  cpu_pct: number | null;
+  memory_pct: number | null;
+  rss_bytes: number | null;
+  vss_bytes: number | null;
+}
+
+export interface OsFileSystem {
+  name: string;
+  mount_point: string;
+  total_bytes: number | null;
+  used_bytes: number | null;
+  used_pct: number | null;
+  used_inode_pct: number | null;
+}
+
+export interface OsSnapshot {
+  at_ms: number;
+  uptime: string | null;
+  vcpus: number | null;
+  memory_total_bytes: number | null;
+  processes: OsProcess[];
+  file_systems: OsFileSystem[];
+}
+
+/** `crates/dbmon/src/api/os_metrics.rs` 의 `OsMetricsResponse`. */
+export interface OsMetricsResponse {
+  instance_id: string;
+  /** `disabled` 는 꺼짐, `stream_missing` 은 로그 없음, `failed` 는 **못 읽음**이다. */
+  status: "ok" | "disabled" | "stream_missing" | "failed";
+  failed: string | null;
+  interval_secs: number | null;
+  from_ms: number;
+  to_ms: number;
+  /** 상한에 걸려 오래된 쪽을 다 읽지 못했다. */
+  truncated: boolean;
+  timestamps_ms: number[];
+  series: OsSeries[];
+  latest: OsSnapshot | null;
+  foreign_events: number;
+  unparsed_events: number;
 }
 
 /**

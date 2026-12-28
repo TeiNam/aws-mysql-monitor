@@ -421,14 +421,17 @@ function PlanDetail({
           <>
             {plan.data.error === null ? null : (
               <p className="mb-3 rounded-md bg-amber-50 p-3 text-sm text-amber-800">
-                계획 수집이 실패했다: <span className="font-mono">{plan.data.error}</span>
+                {plan.data.s3_key === null
+                  ? "계획 수집이 실패했다: "
+                  : "S3 에 저장된 계획을 읽지 못했다: "}
+                <span className="font-mono">{plan.data.error}</span>
               </p>
             )}
             {plan.data.normalized_json === null ? (
               <p className="text-sm text-gray-600">
                 {plan.data.s3_key === null
                   ? "저장된 계획이 없다."
-                  : `300KB 를 넘어 S3 로 오프로드됐다 (${plan.data.s3_key}). 본문 조회 경로는 아직 없다.`}
+                  : `계획 본문이 S3 에 있다 (${plan.data.s3_key}).`}
               </p>
             ) : (
               <PlanTabs json={plan.data.normalized_json} />

@@ -151,6 +151,7 @@ impl RdsDiscovery {
             iam_auth_enabled: db.iam_database_authentication_enabled().unwrap_or(false),
             // Aurora 는 이 값을 주지 않거나 무의미하다(볼륨이 자동 증가한다).
             allocated_storage_gb: db.allocated_storage(),
+            monitoring_interval_secs: db.monitoring_interval(),
             cert_valid_till_ms: db
                 .certificate_details()
                 .and_then(|c| c.valid_till())
@@ -209,6 +210,7 @@ mod tests {
             .availability_zone("ap-northeast-2a")
             .db_instance_class("db.r6g.large")
             .iam_database_authentication_enabled(true)
+            .monitoring_interval(15)
             .tag_list(Tag::builder().key("env").value("prd").build())
             .build();
 
@@ -226,6 +228,7 @@ mod tests {
         assert_eq!(raw.availability_zone.as_deref(), Some("ap-northeast-2a"));
         assert_eq!(raw.instance_class.as_deref(), Some("db.r6g.large"));
         assert!(raw.iam_auth_enabled);
+        assert_eq!(raw.monitoring_interval_secs, Some(15));
         assert_eq!(raw.tags.get("env").map(String::as_str), Some("prd"));
         assert_eq!(raw.region, "ap-northeast-2");
     }

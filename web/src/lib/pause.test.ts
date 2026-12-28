@@ -35,6 +35,7 @@ function inst(name: string, env: Env): InstanceView {
     port: 3306,
     instance_class: null,
     allocated_storage_gb: null,
+    monitoring_interval_secs: null,
     cluster_id: null,
     is_cluster_writer: false,
     iam_auth_enabled: false,

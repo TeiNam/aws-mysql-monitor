@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use dbmon::collector::{CollectParams, InstanceCollector};
 use dbmon_core::env::{Env, EnvResolution};
-use dbmon_core::fakes::{FakeClock, FakeSlowQueryStore, FakeTargetDb};
+use dbmon_core::fakes::{FakeClock, FakePlanBlobStore, FakeSlowQueryStore, FakeTargetDb};
 use dbmon_core::ids::InstanceId;
 use dbmon_core::instance::{Engine, EngineVersion, Instance, InstanceState};
-use dbmon_core::ports::LockWaitRow;
-use dbmon_core::slow_query::{LiteralPolicy, SlowQueryState};
+use dbmon_core::ports::{ExplainOutcome, LockWaitRow, PlanBlobStore};
+use dbmon_core::slow_query::{LiteralPolicy, PlanBundle, SlowQueryState, plan_blob_key};
 
 const ACCOUNT: &str = "123456789012";
 
@@ -34,6 +34,7 @@ fn instance(name: &str) -> Instance {
         availability_zone: None,
         instance_class: None,
         allocated_storage_gb: None,
+        monitoring_interval_secs: None,
         is_cluster_writer: true,
         iam_auth_enabled: false,
         tags: Default::default(),
@@ -508,4 +509,81 @@ async fn history_is_not_applied_without_a_digest_to_match_on() {
         .find(|q| q.thread_id == 1)
         .expect("확정 레코드");
     assert_eq!(done.stats.rows_examined, None);
+}
+
+/// 150KB 인라인 상한을 넘는 플랜. 리터럴을 하나 심어 마스킹까지 본다.
+fn big_plan() -> String {
+    let tables: Vec<String> = (0..4_000)
+        .map(|n| {
+            format!(
+                r#"{{"table":{{"table_name":"t{n}","access_type":"ALL","rows_examined_per_scan":10,"attached_condition":"(`a`.`b` = 'topsecret')"}}}}"#
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"query_block":{{"nested_loop":[{}]}}}}"#,
+        tables.join(",")
+    )
+}
+
+/// 큰 플랜이 나오는 느린 쿼리 하나를 한 tick 수집하고, 저장된 레코드의 플랜을 돌려준다.
+async fn collect_big_plan(blobs: Option<Arc<FakePlanBlobStore>>) -> (PlanBundle, String) {
+    let db = FakeTargetDb::new().with_threads(&[(1, 3)]);
+    *db.explain.lock().unwrap() = Some(ExplainOutcome::Plan(big_plan()));
+    *db.full.lock().unwrap() = vec![dbmon_core::ports::target_db::FullSqlRow {
+        id: 1,
+        db: Some("shop".into()),
+        user: Some("app".into()),
+        host: None,
+        time_secs: 3,
+        info: Some("SELECT * FROM t1 WHERE b = 'topsecret'".into()),
+    }];
+    let store = Arc::new(FakeSlowQueryStore::default());
+    let mut c = InstanceCollector::new(
+        instance("orders-prd-01"),
+        db,
+        store.clone(),
+        FakeClock::new(1_755_500_400_000),
+        params(),
+    )
+    .with_plan_blobs(blobs.map(|b| b as Arc<dyn PlanBlobStore>));
+    c.detect_tick().await.expect("tick");
+    let saved = store.all();
+    assert_eq!(saved.len(), 1, "플랜이 커도 레코드는 저장된다");
+    (saved[0].plan.clone(), plan_blob_key(&saved[0].record_id))
+}
+
+#[tokio::test]
+async fn an_oversized_plan_goes_to_the_blob_store_masked() {
+    let blobs = Arc::new(FakePlanBlobStore::new());
+    let (plan, key) = collect_big_plan(Some(blobs.clone())).await;
+
+    assert_eq!(plan.s3_key.as_deref(), Some(key.as_str()));
+    assert!(plan.normalized_json.is_none(), "본문이 레코드에도 남았다");
+    assert_eq!(plan.error, None);
+    assert!(plan.fingerprint.is_some());
+
+    let body = blobs.get(&key).await.unwrap().expect("본문");
+    assert!(body.len() > 150 * 1024);
+    assert!(!body.contains("topsecret"), "마스킹 전 플랜이 S3 로 나갔다");
+}
+
+/// S3 가 실패해도 슬로우 쿼리는 남고, 레코드가 없는 객체를 가리키지 않는다.
+#[tokio::test]
+async fn a_failed_offload_keeps_the_record_without_a_dangling_key() {
+    let blobs = Arc::new(FakePlanBlobStore::new());
+    blobs.fail_puts(true);
+    let (plan, _) = collect_big_plan(Some(blobs.clone())).await;
+
+    assert_eq!(plan.s3_key, None);
+    assert_eq!(plan.error.as_deref(), Some("s3_offload_failed:unavailable"));
+    assert!(blobs.keys().is_empty());
+}
+
+/// 버킷이 없는 배포는 예전처럼 동작한다.
+#[tokio::test]
+async fn without_a_bucket_an_oversized_plan_is_dropped_with_a_reason() {
+    let (plan, _) = collect_big_plan(None).await;
+    assert_eq!(plan.s3_key, None);
+    assert!(plan.error.expect("사유").starts_with("too_large:"));
 }

@@ -74,6 +74,7 @@ aws-sdk-cloudwatch = { version = "1", default-features = false, features = ["def
 aws-sdk-cloudwatchlogs = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-bedrockruntime = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 # JWKS 조회 전용. `default-features = false` 로 native-tls 를 배제한다 — 시스템 OpenSSL 을
 # 요구하면 ARM64 컨테이너 이미지가 커진다.
 #

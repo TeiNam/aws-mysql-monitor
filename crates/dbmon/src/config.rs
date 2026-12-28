@@ -193,6 +193,26 @@ pub struct StorageConfig {
     /// 프로덕션에서는 비워 둔다(SDK 가 리전에서 엔드포인트를 결정한다).
     #[serde(default)]
     pub endpoint_url: Option<String>,
+    /// 150KB 를 넘는 실행계획을 둘 S3 버킷 이름. 비우면 그 플랜만 버린다(`too_large`).
+    ///
+    /// 버킷 정책이 VPC 엔드포인트 밖의 객체 요청을 거부하는 구성을 전제한다(`docs/install.md` §2).
+    #[serde(default)]
+    pub plan_bucket: Option<String>,
+}
+
+impl StorageConfig {
+    /// 빈 문자열은 "설정하지 않음" 이다 — 태스크 정의가 빈 환경변수를 넘길 수 있다.
+    pub fn plan_bucket(&self) -> Option<&str> {
+        self.plan_bucket.as_deref().filter(|b| !b.is_empty())
+    }
+}
+
+/// S3 버킷 이름 규칙(길이·문자). ARN 이나 `s3://` 를 넣은 실수를 기동에서 잡는다.
+fn is_bucket_name(name: &str) -> bool {
+    (3..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -604,6 +624,16 @@ impl Config {
         if self.storage.data_table.is_empty() || self.storage.config_table.is_empty() {
             return Err(err("storage", "data_table 과 config_table 은 필수다"));
         }
+        if self
+            .storage
+            .plan_bucket()
+            .is_some_and(|b| !is_bucket_name(b))
+        {
+            return Err(err(
+                "storage.plan_bucket",
+                "버킷 이름만 넣는다 (ARN·s3:// 가 아니다)",
+            ));
+        }
         // **약한 토큰으로 기동하지 않는다.** 짧은 공유 토큰은 인증이 있는 것처럼
         // 보이면서 없는 상태다. 값 자체는 오류 메시지에 넣지 않는다(로그로 흐른다).
         if let Some(t) = self.http.auth_token.as_deref() {
@@ -946,6 +976,7 @@ fn default_document() -> toml::Value {
             data_table: String::new(),
             config_table: String::new(),
             endpoint_url: None,
+            plan_bucket: None,
         }),
     );
     toml::Value::Table(t)
@@ -1067,6 +1098,23 @@ config_table = "dbmon-config"
             envs.iter().map(|(k, v)| (k.to_string(), v.to_string())),
         );
         Config::from_value(root)
+    }
+
+    #[test]
+    fn plan_bucket_is_optional_and_must_be_a_bare_name() {
+        let load = |v: &str| load_str(minimal_toml(), &[("DBMON__STORAGE__PLAN_BUCKET", v)]);
+        assert_eq!(
+            load_str(minimal_toml(), &[]).unwrap().storage.plan_bucket(),
+            None
+        );
+        assert_eq!(load("").unwrap().storage.plan_bucket(), None);
+        assert_eq!(
+            load("dbmon-plans-prd").unwrap().storage.plan_bucket(),
+            Some("dbmon-plans-prd")
+        );
+        for bad in ["arn:aws:s3:::dbmon-plans-prd", "s3://dbmon-plans-prd", "ab"] {
+            assert!(load(bad).is_err(), "{bad} 를 받아들였다");
+        }
     }
 
     #[test]

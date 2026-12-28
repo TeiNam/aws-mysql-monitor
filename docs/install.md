@@ -97,11 +97,12 @@ Two tables. **They must exist before the task starts** — the app does not crea
 
 Point-in-time recovery on both is advised.
 
-**There is no S3 offload.** Plans are stored inline on the record. A plan whose masked JSON
-exceeds 150 KB is dropped with the reason `too_large:<n>KB` and the rest of the record is kept —
-losing the slow query itself because its plan was big would be the worse trade. (An earlier
-`storage.plan_bucket` setting was declared but never read, so it is gone; the offload is on the
-roadmap.)
+**Large plans go to S3, if you give it a bucket.** Plans are stored inline on the record. A plan
+whose masked JSON exceeds 150 KB is written to `storage.plan_bucket` and the record keeps only the
+key; the API reads it back, so nothing changes on screen. Without a bucket (or above 8 MB) the plan
+is dropped with the reason `too_large:<n>KB` and the rest of the record is kept — losing the slow
+query itself because its plan was big would be the worse trade. AI tuning never sends an offloaded
+plan to the model, and says so in the advice.
 
 ### With the CLI
 
@@ -187,6 +188,52 @@ done
 aws dynamodb describe-table --table-name "dbmon-data-$ENV" \
   --query 'Table.[TableStatus,KeySchema,GlobalSecondaryIndexes[].IndexName]' --output json
 ```
+
+**Plan bucket (optional)** — private, and reachable only through the VPC's S3 gateway endpoint.
+
+```bash
+PLAN_BUCKET="dbmon-plans-$ENV-$ACCOUNT"
+VPC_ID=vpc-0123456789abcdef0      # the VPC the task runs in
+VPCE_ID=$(aws ec2 describe-vpc-endpoints \
+  --filters "Name=vpc-id,Values=$VPC_ID" "Name=service-name,Values=com.amazonaws.$AWS_REGION.s3" \
+            "Name=vpc-endpoint-type,Values=Gateway" \
+  --query 'VpcEndpoints[0].VpcEndpointId' --output text)
+echo "$VPCE_ID"                   # `None` means the VPC has no S3 gateway endpoint: create one first
+
+aws s3api create-bucket --bucket "$PLAN_BUCKET" \
+  --create-bucket-configuration "LocationConstraint=$AWS_REGION" \
+  --object-ownership BucketOwnerEnforced
+aws s3api put-public-access-block --bucket "$PLAN_BUCKET" --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+aws s3api put-bucket-encryption --bucket "$PLAN_BUCKET" --server-side-encryption-configuration \
+  "{\"Rules\":[{\"ApplyServerSideEncryptionByDefault\":{\"SSEAlgorithm\":\"aws:kms\",\"KMSMasterKeyID\":\"$KEY_ARN\"},\"BucketKeyEnabled\":true}]}"
+aws s3api put-bucket-lifecycle-configuration --bucket "$PLAN_BUCKET" --lifecycle-configuration \
+  '{"Rules":[{"ID":"ttl35","Status":"Enabled","Filter":{"Prefix":"ttl35/"},"Expiration":{"Days":40}}]}'
+
+cat > /tmp/plan-bucket.json <<JSON
+{ "Version": "2012-10-17", "Statement": [
+  { "Sid": "DenyObjectAccessOutsideVpce", "Effect": "Deny", "Principal": "*",
+    "Action": ["s3:GetObject","s3:PutObject","s3:DeleteObject"],
+    "Resource": "arn:aws:s3:::$PLAN_BUCKET/*",
+    "Condition": { "StringNotEquals": { "aws:SourceVpce": "$VPCE_ID" }}},
+  { "Sid": "DenyInsecureTransport", "Effect": "Deny", "Principal": "*", "Action": "s3:*",
+    "Resource": ["arn:aws:s3:::$PLAN_BUCKET","arn:aws:s3:::$PLAN_BUCKET/*"],
+    "Condition": { "Bool": { "aws:SecureTransport": "false" }}}
+]}
+JSON
+aws s3api put-bucket-policy --bucket "$PLAN_BUCKET" --policy file:///tmp/plan-bucket.json
+
+# run this from outside the VPC: it must fail with AccessDenied
+echo '{}' | aws s3 cp - "s3://$PLAN_BUCKET/ttl35/_outside.json"
+```
+
+> ⚠ **The task subnets' route tables must be associated with that endpoint.** Otherwise the request
+> leaves through NAT, `aws:SourceVpce` is absent, and S3 answers `AccessDenied` even though IAM is
+> right. The app writes a probe object at startup and logs an error when it cannot.
+
+In `us-east-1`, drop `--create-bucket-configuration`. The 40 days must stay above the 35-day item
+TTL, or a record points at a deleted object. The policy denies object access only, so bucket settings
+stay manageable from outside the VPC; reading a plan object from the console does not work.
 
 
 ## 3. IAM — task role
@@ -302,6 +349,17 @@ If a group does not exist yet (slow log never written, or log export disabled) t
 `슬로우로그 원천이 없다 … (장애가 아니다)` once per round at info level and keeps going — a
 missing group is an environment fact, not an outage.
 
+```json
+{ "Sid": "EnhancedMonitoringRead", "Effect": "Allow", "Action": ["logs:GetLogEvents"],
+  "Resource": ["arn:aws:logs:*:123456789012:log-group:RDSOSMetrics:log-stream:*"] }
+```
+
+This feeds the **OS metrics** tab (per-process CPU, disk latency, swap). It works only for instances
+with Enhanced Monitoring turned on (`MonitoringInterval` > 0); the app reads the setting during
+discovery and never changes it. The log is read only while the tab is open. A read stops at 12 MB
+or 15 seconds, so at a 1-second interval expect roughly the last 25 minutes, and the tab says where
+it stopped. Without this permission only that tab fails; collection is unaffected.
+
 ### 3.5 Multi-region
 
 No extra IAM. The same task role works in every region; the app creates a client per region.
@@ -320,7 +378,7 @@ The IAM-auth token providers and CloudWatch Logs clients are built **once at sta
 instances appear in the list — but collection reports "no auth provider for this instance" and the
 slow-log read has no client. **Put every region you collect from in both places**, and restart
 after adding one to the file. CloudWatch metric clients are the exception: they are created lazily
-per `(account, region)`, so fleet metrics work for a Settings-only region.
+per `(account, region)`, so fleet metrics and the OS metrics tab work for a Settings-only region.
 
 Everything the app reads per region needs to exist there: slow-log groups are regional, and
 CloudWatch metrics live in the instance's region (the app keys its CloudWatch clients by
@@ -352,7 +410,9 @@ Permissions:
   "Statement": [{ "Effect": "Allow",
     "Action": ["rds:DescribeDBInstances","rds:DescribeDBClusters","rds:ListTagsForResource",
                "cloudwatch:GetMetricData"],
-    "Resource": "*" }] }
+    "Resource": "*" },
+  { "Effect": "Allow", "Action": ["logs:GetLogEvents"],
+    "Resource": "arn:aws:logs:*:111122223333:log-group:RDSOSMetrics:log-stream:*" }] }
 ```
 
 **Listing is an API call — it needs no network path.** VPC peering or Transit Gateway is only
@@ -368,6 +428,7 @@ guessing:
 |---|---|---|
 | Discovery (`rds:Describe*`) | **works** (assumes the role) | — |
 | CloudWatch metrics | **works** (assumes the role) | — |
+| OS metrics (`logs:GetLogEvents`) | **works** (assumes the role) | — |
 | IAM DB auth (`rds-db:connect`) | refused | a management-signed token reaches the target DB and fails as "no DB account" |
 | Slow log (`logs:FilterLogEvents`) | refused | the group name carries no account, so a same-named instance in the management account gets read and **its SQL stored against the target instance** |
 
@@ -493,6 +554,22 @@ aws iam put-role-policy --role-name "dbmon-$ENV-ecs-task" \
   --policy-name dbmon-storage --policy-document file:///tmp/storage.json
 ```
 
+**Task role — plan bucket.** Only if you created one in §2.
+
+```bash
+cat > /tmp/plans.json <<JSON
+{ "Version": "2012-10-17", "Statement": [
+  { "Sid": "PlanBlobs", "Effect": "Allow", "Action": ["s3:GetObject","s3:PutObject"],
+    "Resource": "arn:aws:s3:::$PLAN_BUCKET/ttl35/*" },
+  { "Sid": "PlanBlobsKms", "Effect": "Allow",
+    "Action": ["kms:Decrypt","kms:GenerateDataKey"], "Resource": "$KEY_ARN",
+    "Condition": { "StringEquals": { "kms:ViaService": "s3.$AWS_REGION.amazonaws.com" }}}
+]}
+JSON
+aws iam put-role-policy --role-name "dbmon-$ENV-ecs-task" \
+  --policy-name dbmon-plans --policy-document file:///tmp/plans.json
+```
+
 **Task role — discovery, metrics, slow logs** (§3.2, §3.4). Omit the `cluster` form and Aurora
 silently never backfills.
 
@@ -515,7 +592,9 @@ cat > /tmp/discovery.json <<JSON
       "arn:aws:logs:$AWS_REGION:$ACCOUNT:log-group:/aws/rds/instance/*/slowquery",
       "arn:aws:logs:$AWS_REGION:$ACCOUNT:log-group:/aws/rds/instance/*/slowquery:*",
       "arn:aws:logs:$AWS_REGION:$ACCOUNT:log-group:/aws/rds/cluster/*/slowquery",
-      "arn:aws:logs:$AWS_REGION:$ACCOUNT:log-group:/aws/rds/cluster/*/slowquery:*"] }
+      "arn:aws:logs:$AWS_REGION:$ACCOUNT:log-group:/aws/rds/cluster/*/slowquery:*"] },
+  { "Sid": "EnhancedMonitoringRead", "Effect": "Allow", "Action": ["logs:GetLogEvents"],
+    "Resource": ["arn:aws:logs:*:$ACCOUNT:log-group:RDSOSMetrics:log-stream:*"] }
 ]}
 JSON
 aws iam put-role-policy --role-name "dbmon-$ENV-ecs-task" \
@@ -592,7 +671,7 @@ aws iam simulate-principal-policy --policy-source-arn "$ROLE" \
 | Direction | Rule |
 |---|---|
 | Task → RDS | DB security group: allow **TCP 3306 from the task security group** (not a CIDR). Security-group references survive IP changes. |
-| Task → AWS APIs | NAT gateway, or interface VPC endpoints for `dynamodb` (gateway), `rds`, `monitoring`, `logs`, `secretsmanager`, `bedrock-runtime`, `sts`, `ecr.api`, `ecr.dkr`, plus the **S3 gateway endpoint** (ECR stores image layers in S3 — the app itself never touches S3). Endpoints avoid NAT data charges and keep traffic off the internet. |
+| Task → AWS APIs | NAT gateway, or interface VPC endpoints for `dynamodb` (gateway), `rds`, `monitoring`, `logs`, `secretsmanager`, `bedrock-runtime`, `sts`, `ecr.api`, `ecr.dkr`, plus the **S3 gateway endpoint** (ECR stores image layers in S3, and the plan bucket in §2 accepts nothing else). Endpoints avoid NAT data charges and keep traffic off the internet. |
 | ALB → Task | Target group on 8080, health check path **`/readyz`**. |
 | Task inbound | The ALB security group, **or** an admin/VPN security group when running without an ALB. Nothing else. |
 
@@ -733,6 +812,7 @@ half-working process that collects but cannot store is worse than one that refus
 
 | Key | Default | Meaning |
 |---|---|---|
+| `storage.plan_bucket` | *(empty)* | S3 bucket **name** for plans over 150 KB (§2). Empty drops those plans. |
 | `role` | `all` | `all` / `api` / `collector` / `control`. Split when you scale out. |
 | `http.bind`, `http.port` | `0.0.0.0`, `8080` | |
 | `http.shutdown_grace_secs` | `45` | Must be < ECS `stopTimeout`. |

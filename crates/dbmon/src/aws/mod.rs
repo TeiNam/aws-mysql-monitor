@@ -31,4 +31,6 @@ pub mod cw_fetchers;
 pub mod discovery;
 pub mod filter;
 pub mod fleet;
+pub mod os_metrics;
+pub mod plan_blobs;
 pub mod rds;

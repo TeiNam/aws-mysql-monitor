@@ -50,6 +50,8 @@ pub struct RawDbInstance {
     /// 바이트만 보여주면 "18GB 남았다" 가 위험한지 알 수 없다 — 20GB 할당이면 위험이고
     /// 1TB 할당이면 정상이다.
     pub allocated_storage_gb: Option<i32>,
+    /// Enhanced Monitoring 주기(초). 0 이면 꺼져 있다.
+    pub monitoring_interval_secs: Option<i32>,
     pub is_cluster_writer: bool,
     pub iam_auth_enabled: bool,
     /// `CertificateDetails.ValidTill` (FR-DSC-13).
@@ -146,6 +148,7 @@ pub fn to_instance(
             Engine::AuroraMysql => None,
             Engine::Mysql => raw.allocated_storage_gb,
         },
+        monitoring_interval_secs: raw.monitoring_interval_secs,
         is_cluster_writer: raw.is_cluster_writer,
         iam_auth_enabled: raw.iam_auth_enabled,
         tags: raw.tags.clone(),

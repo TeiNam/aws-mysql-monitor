@@ -236,6 +236,10 @@ pub struct Instance {
     /// 이미 있고, 없으면 그 항목을 읽다 실패해 `list()` 가 조용히 건너뛴다.
     #[serde(default)]
     pub allocated_storage_gb: Option<i32>,
+    /// Enhanced Monitoring 수집 주기(초). `Some(0)` 은 꺼짐, `None` 은 **아직 모른다**
+    /// (이 필드가 생기기 전의 레코드 — 다음 탐색이 채운다).
+    #[serde(default)]
+    pub monitoring_interval_secs: Option<i32>,
     /// Aurora 클러스터에서 라이터인가. 페일오버로 바뀐다.
     pub is_cluster_writer: bool,
     pub iam_auth_enabled: bool,

@@ -36,11 +36,15 @@ use dbmon_core::error::Result;
 use dbmon_core::inflight::{FinalizeReason, Identity, InFlightTracker, Observation};
 use dbmon_core::instance::Instance;
 use dbmon_core::ports::target_db::{Excludes, ExplainOutcome, PlanFailure, TargetDb};
-use dbmon_core::ports::{SlowQueryStore, target_db::FullSqlRow, target_db::StmtCurrentRow};
-use dbmon_core::slow_query::{LiteralPolicy, PlanSource, SlowQueryState};
+use dbmon_core::ports::{
+    PlanBlobStore, SlowQueryStore, target_db::FullSqlRow, target_db::StmtCurrentRow,
+};
+use dbmon_core::slow_query::{
+    LiteralPolicy, PlanBundle, PlanSource, SlowQuery, SlowQueryState, plan_blob_key,
+};
 use dbmon_core::time::Clock;
 
-use build::{CaptureInput, build};
+use build::{CaptureInput, OversizedPlan, build};
 
 /// 한 tick 의 관측 결과. 메트릭으로 내보낸다.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -83,6 +87,10 @@ pub struct TickStats {
     /// 마스킹 후조건 실패로 `off` 로 강등된 레코드 수 (T-36).
     pub masking_degraded: usize,
     pub plan_redactions: usize,
+    /// 레코드에 담기에 너무 커서 S3 로 보낸 플랜 수.
+    pub plans_offloaded: usize,
+    /// S3 저장이 실패한 플랜 수. 레코드는 저장되고 플랜은 시도 상한까지 다시 얻는다.
+    pub plan_offload_failed: usize,
     pub store_errors: usize,
     /// **아직 관측 중이라고 다시 쓴 레코드 수** (고아 오판 방지 — `heartbeat` 참조).
     pub heartbeats: usize,
@@ -169,6 +177,8 @@ pub struct InstanceCollector<D, S, C> {
     instance: Instance,
     db: D,
     store: Arc<S>,
+    /// 레코드에 담기에 너무 큰 플랜을 두는 곳. 없으면 그 플랜은 버린다(`too_large`).
+    plan_blobs: Option<Arc<dyn PlanBlobStore>>,
     clock: C,
     tracker: InFlightTracker,
     offset: ClockOffset,
@@ -207,6 +217,7 @@ where
             instance,
             db,
             store,
+            plan_blobs: None,
             clock,
             tracker: InFlightTracker::default(),
             offset: ClockOffset::default(),
@@ -217,6 +228,54 @@ where
             lexical_divergence: false,
             for_connection_denied: false,
             ticks_without_db_time: AtomicU64::new(0),
+        }
+    }
+
+    pub fn with_plan_blobs(self, plan_blobs: Option<Arc<dyn PlanBlobStore>>) -> Self {
+        Self { plan_blobs, ..self }
+    }
+
+    /// 너무 커서 뗀 플랜을 S3 에 두고 레코드가 그 키를 가리키게 한다.
+    ///
+    /// **S3 가 먼저다** — 레코드가 없는 객체를 가리키는 것보다, 가리키는 레코드가 없는
+    /// 객체가 남는 편이 낫다(수명주기 규칙이 지운다). 실패하면 레코드는 플랜 없이 저장된다.
+    async fn offload_plan(&self, query: SlowQuery, plan: OversizedPlan) -> (SlowQuery, bool) {
+        let Some(blobs) = &self.plan_blobs else {
+            return (query, true);
+        };
+        let key = plan_blob_key(&query.record_id);
+        match blobs.put(&key, &plan.json).await {
+            Ok(()) => {
+                let stored = PlanBundle {
+                    s3_key: Some(key),
+                    ..plan.bundle
+                };
+                (
+                    SlowQuery {
+                        plan: stored,
+                        ..query
+                    },
+                    true,
+                )
+            }
+            Err(e) => {
+                tracing::warn!(
+                    instance = %self.instance.id,
+                    error = %crate::telemetry::Scrubbed(&e),
+                    "큰 플랜을 S3 에 저장하지 못했다 — 레코드만 저장한다"
+                );
+                let failed = PlanBundle {
+                    error: Some(format!("s3_offload_failed:{}", e.code())),
+                    ..query.plan.clone()
+                };
+                (
+                    SlowQuery {
+                        plan: failed,
+                        ..query
+                    },
+                    false,
+                )
+            }
         }
     }
 
@@ -757,14 +816,20 @@ where
             };
             stats.masking_degraded += usize::from(out.masking_degraded);
             stats.plan_redactions += out.plan_redactions;
+            let (query, plan_kept) = match out.oversized_plan {
+                Some(big) => self.offload_plan(out.query, big).await,
+                None => (out.query, true),
+            };
+            stats.plans_offloaded += usize::from(query.plan.s3_key.is_some());
+            stats.plan_offload_failed += usize::from(!plan_kept);
             // **키를 받는 형태로 저장한다.** 하트비트는 계산한 키가 아니라 이 자리에만
             // 신호를 올린다 — 추정으로 만든 키는 관측자가 바뀌면 어긋난다.
-            match self.store.upsert_merged_keyed(&out.query).await {
+            match self.store.upsert_merged_keyed(&query).await {
                 Ok((_, key)) => {
                     stats.prefetch_saved += 1;
                     self.tracker.record_saved(*id, now_ms, key);
-                    // **저장이 성공한 뒤에** 플랜을 얻었다고 센다.
-                    if plan.json.is_some() {
+                    // **저장이 성공한 뒤에** 플랜을 얻었다고 센다. S3 에 못 둔 것은 얻은 게 아니다.
+                    if plan.json.is_some() && plan_kept {
                         self.tracker.record_plan_saved(*id);
                     }
                 }

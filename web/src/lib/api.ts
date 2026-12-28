@@ -28,6 +28,7 @@ import type {
   InstanceView,
   ListResponse,
   LockSnapshot,
+  OsMetricsResponse,
   PlanView,
   SettingsProblem,
   SettingsView,
@@ -239,6 +240,22 @@ export async function fetchInstanceLocks(
   return body;
 }
 
+/** Enhanced Monitoring 의 OS 지표. 서버가 CloudWatch Logs 를 읽는다(30초 캐시). */
+export async function fetchInstanceOsMetrics(
+  instanceId: string,
+  minutes: number,
+  signal: AbortSignal | null,
+): Promise<OsMetricsResponse> {
+  const body = await apiGet<OsMetricsResponse>(
+    `/api/instances/${encodeURIComponent(instanceId)}/os-metrics${queryString({ minutes })}`,
+    signal,
+  );
+  if (!Array.isArray(body.series) || !Array.isArray(body.timestamps_ms)) {
+    throw new ApiError(200, "malformed_response");
+  }
+  return body;
+}
+
 export function fetchCollectorStatus(signal: AbortSignal | null): Promise<CollectorStatus> {
   return apiGet<CollectorStatus>("/api/collector/status", signal).then(withArrayDefaults);
 }
@@ -420,4 +437,5 @@ export const queryKeys = {
   /** 범위가 키에 들어간다 — 안 넣으면 범위를 바꿔도 앞 결과가 그려진다. */
   instanceMetrics: (id: string, rangeMs: number) => ["instance-metrics", id, rangeMs] as const,
   instanceLocks: (id: string) => ["instance-locks", id] as const,
+  instanceOsMetrics: (id: string, minutes: number) => ["instance-os-metrics", id, minutes] as const,
 };

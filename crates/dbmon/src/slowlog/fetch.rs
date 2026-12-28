@@ -546,6 +546,7 @@ mod tests {
             availability_zone: None,
             instance_class: None,
             allocated_storage_gb: None,
+            monitoring_interval_secs: None,
             is_cluster_writer: true,
             iam_auth_enabled: false,
             tags: Default::default(),

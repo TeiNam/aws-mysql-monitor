@@ -219,7 +219,7 @@ pub struct ExecStats {
 pub struct PlanBundle {
     /// **리터럴이 마스킹된** 플랜 JSON (FR-PLN-09).
     pub normalized_json: Option<String>,
-    /// 300KB 초과 시 S3 오프로드 키. 만료 티어를 접두에 포함한다 (F27).
+    /// 인라인 상한(150KB) 초과 시 S3 오프로드 키. 만료 티어를 접두에 포함한다 (F27).
     pub s3_key: Option<String>,
     pub format_version: Option<String>,
     pub tree_text: Option<String>,
@@ -233,6 +233,21 @@ impl PlanBundle {
     pub fn has_plan(&self) -> bool {
         self.normalized_json.is_some() || self.s3_key.is_some()
     }
+}
+
+/// 오프로드한 플랜의 S3 키 접두. 버킷 수명주기 규칙(`ttl35`, 40일)이 이 접두로 만료시킨다 —
+/// 바꾸면 그 규칙과 어긋나 객체가 영구히 남는다.
+pub const PLAN_BLOB_PREFIX: &str = "ttl35/";
+
+/// 레코드 하나의 플랜 키. **결정적이다** — 재시도가 같은 객체를 덮어쓰므로 고아가 늘지 않는다.
+///
+/// `record_id` 의 `:` 는 S3 키에서 특수 처리가 필요한 문자라 `_` 로 바꾼다. 인스턴스 id 의
+/// `/` 는 그대로 둔다(계정/리전/이름 접두가 생겨 콘솔에서 찾기 쉽다).
+pub fn plan_blob_key(record_id: &crate::ids::RecordId) -> String {
+    format!(
+        "{PLAN_BLOB_PREFIX}{}.json",
+        record_id.as_str().replace(':', "_")
+    )
 }
 
 /// 이 실행이 **행 락을 기다리는 중에** 관측됐다 — 그때 막고 있던 세션(블로커).
@@ -457,6 +472,21 @@ pub fn duration_rank(s: DurationSource) -> u8 {
 
 #[cfg(test)]
 mod tests {
+
+    /// 플랜 키는 수명주기 접두 아래에 있고, `:` 가 없고, 같은 레코드면 같다.
+    #[test]
+    fn plan_blob_key_is_deterministic_and_under_the_lifecycle_prefix() {
+        let inst = crate::ids::InstanceId::new("123456789012", "ap-northeast-2", "orders-prd-01")
+            .expect("id");
+        let id = crate::ids::RecordId::new(&inst, 42, 1_755_500_400_123);
+        let key = super::plan_blob_key(&id);
+        assert_eq!(
+            key,
+            "ttl35/123456789012/ap-northeast-2/orders-prd-01_42_1755500400.json"
+        );
+        assert!(key.starts_with(super::PLAN_BLOB_PREFIX));
+        assert_eq!(key, super::plan_blob_key(&id));
+    }
 
     /// **겹침이 판정이다 — 창만 보면 연속한 두 실행이 합쳐진다.**
     ///

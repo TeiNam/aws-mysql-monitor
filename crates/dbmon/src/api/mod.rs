@@ -27,6 +27,7 @@ pub mod cursor;
 pub mod hub;
 pub mod locks;
 pub mod metrics;
+pub mod os_metrics;
 pub mod settings;
 pub mod topic;
 pub mod tuning;
@@ -115,6 +116,8 @@ fn checked_range(from_ms: i64, to_ms: i64) -> Result<TimeRange, ApiError> {
 #[derive(Clone)]
 pub struct ApiState {
     pub store: Arc<AppSlowQueryStore>,
+    /// 150KB 를 넘는 플랜 본문. `None` 이면 버킷이 설정되지 않은 배포다.
+    pub plan_blobs: Option<Arc<dyn dbmon_core::ports::PlanBlobStore>>,
     pub registry: Arc<crate::store::registry::DynamoInstanceRegistry>,
     pub policy: AuthPolicy,
     /// 커서 서명 키. **프로세스마다 다르다** — 재시작하면 기존 커서가 무효해진다.
@@ -136,6 +139,8 @@ pub struct ApiState {
     /// CloudWatch 메트릭. 자격증명이 없으면 조회가 실패하고 **빈 값 + 경고 로그**가 된다
     /// (503 이 아니다 — 다른 값은 계속 보여야 한다).
     pub metrics: Arc<crate::api::metrics::MetricsService>,
+    /// Enhanced Monitoring OS 지표. CloudWatch **Logs** 를 화면이 열렸을 때만 읽는다.
+    pub os_metrics: Arc<crate::api::os_metrics::OsMetricsService>,
     /// 이 워커의 식별자. 감사 로그와 화면 표시용.
     pub worker_id: String,
     /// 운영자가 화면에서 바꾸는 설정. **저장소가 진실이므로 워커 전체에 적용된다.**
@@ -204,6 +209,10 @@ pub fn router(state: ApiState) -> axum::Router {
         .route("/api/metrics/fleet", get(metrics_fleet))
         .route("/api/metrics/instance/{id}", get(metrics_instance))
         .route("/api/instances/{id}/locks", get(locks::get_locks))
+        .route(
+            "/api/instances/{id}/os-metrics",
+            get(os_metrics::get_os_metrics),
+        )
         .route("/api/collector/status", get(collector_status))
         .route("/api/collector/pause", axum::routing::post(collector_pause))
         .route(
@@ -735,6 +744,8 @@ struct InstanceView {
     instance_class: Option<String>,
     /// 할당 스토리지(GiB). **RDS 전용.** 화면이 `FreeStorageSpace` 를 퍼센트로 바꾸는 분모다.
     allocated_storage_gb: Option<i32>,
+    /// Enhanced Monitoring 주기(초). 0 은 꺼짐, `null` 은 아직 탐색 전.
+    monitoring_interval_secs: Option<i32>,
     cluster_id: Option<String>,
     is_cluster_writer: bool,
     iam_auth_enabled: bool,
@@ -791,6 +802,7 @@ fn instance_view(i: &dbmon_core::instance::Instance) -> InstanceView {
         port: i.port,
         instance_class: i.instance_class.clone(),
         allocated_storage_gb: i.allocated_storage_gb,
+        monitoring_interval_secs: i.monitoring_interval_secs,
         cluster_id: i.cluster_id.as_ref().map(|c| c.as_str().to_string()),
         is_cluster_writer: i.is_cluster_writer,
         iam_auth_enabled: i.iam_auth_enabled,
@@ -1377,6 +1389,53 @@ pub(crate) async fn record_for(
     Ok(found)
 }
 
+/// 플랜 응답을 만든다. S3 로 오프로드된 본문은 여기서 읽어 채운다.
+///
+/// **키는 요청이 아니라 레코드에서 온다** — 호출부가 [`record_for`] 로 환경 스코프를 확인한
+/// 레코드다. 못 읽으면 응답을 실패시키지 않고 `error` 에 사유를 적는다: 참조 테이블 같은
+/// 나머지는 여전히 유효하다.
+async fn plan_view(
+    blobs: Option<&dyn dbmon_core::ports::PlanBlobStore>,
+    record: &dbmon_core::slow_query::SlowQuery,
+) -> view::PlanView {
+    let view = view::PlanView::from_record(record);
+    let Some(key) = view
+        .s3_key
+        .as_deref()
+        .filter(|_| view.normalized_json.is_none())
+    else {
+        return view;
+    };
+    let body = match blobs {
+        None => Err("s3_not_configured".to_string()),
+        Some(_) if !key.starts_with(dbmon_core::slow_query::PLAN_BLOB_PREFIX) => {
+            Err("s3_key_invalid".to_string())
+        }
+        Some(b) => match b.get(key).await {
+            Ok(Some(json)) => Ok(json),
+            Ok(None) => Err("s3_object_missing".to_string()),
+            Err(e) => {
+                tracing::warn!(
+                    record = %view.record_id,
+                    error = %crate::telemetry::Scrubbed(&e),
+                    "오프로드된 플랜을 읽지 못했다"
+                );
+                Err(format!("s3_read_failed:{}", e.code()))
+            }
+        },
+    };
+    match body {
+        Ok(json) => view::PlanView {
+            normalized_json: Some(json),
+            ..view
+        },
+        Err(reason) => view::PlanView {
+            error: Some(reason),
+            ..view
+        },
+    }
+}
+
 async fn get_query_plan(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -1384,7 +1443,7 @@ async fn get_query_plan(
 ) -> Result<Json<view::PlanView>, ApiError> {
     let ctx = context_of(&state, &headers).await?;
     let found = record_for(&state, &ctx, id).await?;
-    Ok(Json(view::PlanView::from_record(&found)))
+    Ok(Json(plan_view(state.plan_blobs.as_deref(), &found).await))
 }
 
 /// 실행계획을 마크다운으로. 참조 대시보드의 "Download Markdown" 대응.
@@ -1450,7 +1509,7 @@ async fn get_query_markdown(
         }
     }
 
-    let plan = view::PlanView::from_record(&found);
+    let plan = plan_view(state.plan_blobs.as_deref(), &found).await;
     let _ = writeln!(md);
     let _ = writeln!(md, "## 실행계획");
     let _ = writeln!(md);
@@ -1463,10 +1522,7 @@ async fn get_query_markdown(
     if let Some(json) = &plan.normalized_json {
         let _ = writeln!(md, "```json\n{json}\n```");
     } else if let Some(key) = &plan.s3_key {
-        let _ = writeln!(
-            md,
-            "> 300KB 를 넘어 오프로드됐다: `{key}` (조회 경로 미구현)"
-        );
+        let _ = writeln!(md, "> 본문은 S3 에 있지만 읽지 못했다: `{key}`");
     } else if plan.error.is_none() {
         let _ = writeln!(md, "> 저장된 계획이 없다.");
     }
@@ -2013,6 +2069,39 @@ async fn backfill_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 오프로드된 본문은 읽어 채우고, 못 읽으면 **응답은 살리고 사유를 적는다.**
+    #[tokio::test]
+    async fn an_offloaded_plan_is_read_back_or_explained() {
+        use dbmon_core::fakes::FakePlanBlobStore;
+        use dbmon_core::ports::PlanBlobStore;
+
+        let mut record = crate::store::tests::sample();
+        let key = dbmon_core::slow_query::plan_blob_key(&record.record_id);
+        record.plan = dbmon_core::slow_query::PlanBundle {
+            s3_key: Some(key.clone()),
+            ..Default::default()
+        };
+        let blobs = FakePlanBlobStore::new();
+
+        let missing = plan_view(Some(&blobs), &record).await;
+        assert_eq!(missing.error.as_deref(), Some("s3_object_missing"));
+
+        blobs.put(&key, "{}").await.expect("put");
+        let found = plan_view(Some(&blobs), &record).await;
+        assert_eq!(found.normalized_json.as_deref(), Some("{}"));
+        assert_eq!(found.error, None);
+
+        let unset = plan_view(None, &record).await;
+        assert_eq!(unset.error.as_deref(), Some("s3_not_configured"));
+
+        // 접두 밖의 키는 읽지 않는다.
+        blobs.put("other/x.json", "{}").await.expect("put");
+        record.plan.s3_key = Some("other/x.json".into());
+        let outside = plan_view(Some(&blobs), &record).await;
+        assert_eq!(outside.error.as_deref(), Some("s3_key_invalid"));
+        assert_eq!(outside.normalized_json, None);
+    }
 
     fn ctx(role: dbmon_core::rbac::Role, envs: &[Env]) -> AuthContext {
         AuthContext {

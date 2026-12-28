@@ -165,6 +165,8 @@ pub struct TuningContext {
     pub schema_name: Option<String>,
     /// **마스킹된** 실행계획 JSON (T-16). 원본 플랜을 보내지 않는다.
     pub plan_json: Option<String>,
+    /// 플랜이 있지만 **너무 커서 보내지 않았다**(S3 오프로드). 수집 실패와 다른 사실이다.
+    pub plan_omitted: bool,
     pub plan_tree: Option<String>,
     /// 실측 지표. 모델이 만들 수 없는 숫자다.
     pub duration_ms: i64,
@@ -967,6 +969,11 @@ pub fn validate(
                 .to_string(),
         );
     }
+    if context.plan_omitted {
+        caveats.push(
+            "실행계획이 너무 커서 모델에 보내지 않았다 — 스키마와 실측만으로 분석했다".to_string(),
+        );
+    }
     if context.tables_truncated {
         caveats.push(format!(
             "참조 테이블이 {MAX_TABLES}개를 넘어 일부만 분석했다"
@@ -1387,7 +1394,12 @@ pub fn build_prompt(context: &TuningContext) -> String {
         out.push_str(json);
         out.push_str("\n```\n\n");
     }
-    if context.plan_json.is_none() && context.plan_tree.is_none() {
+    if context.plan_omitted {
+        out.push_str(
+            "## 실행계획\n\n너무 커서 싣지 않았다. 계획의 내용을 추측하지 말고 스키마와 \
+             실측만으로 판단한다.\n\n",
+        );
+    } else if context.plan_json.is_none() && context.plan_tree.is_none() {
         out.push_str("## 실행계획\n\n없다 — 수집에 실패했다. 스키마와 실측만으로 판단한다.\n\n");
     }
 
@@ -1723,6 +1735,7 @@ mod tests {
             statement_type: "select".into(),
             schema_name: Some("shop".into()),
             plan_json: Some(r#"{"query_block":{}}"#.into()),
+            plan_omitted: false,
             plan_tree: None,
             duration_ms: 4_200,
             rows_examined: Some(820_000),
@@ -2679,6 +2692,17 @@ mod tests {
         c.plan_json = None;
         let p = build_prompt(&c);
         assert!(p.contains("수집에 실패"), "{p}");
+    }
+
+    /// 너무 커서 뺀 플랜은 "수집 실패" 로 말하지 않는다 — 모델도 사용자도 다르게 읽는다.
+    #[test]
+    fn an_omitted_plan_is_not_reported_as_a_collection_failure() {
+        let mut c = context(vec![]);
+        c.plan_json = None;
+        c.plan_omitted = true;
+        let p = build_prompt(&c);
+        assert!(p.contains("너무 커서"), "{p}");
+        assert!(!p.contains("수집에 실패"), "{p}");
     }
 
     #[test]

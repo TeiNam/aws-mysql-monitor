@@ -157,6 +157,7 @@ async fn build_stores(config: &Config, hub: &dbmon::api::hub::Hub) -> anyhow::Re
     ));
 
     Ok(Stores {
+        plan_blobs: build_plan_blobs(config).await,
         dynamo: client.clone(),
         slow_query,
         lease: Arc::new(dbmon::store::lease::DynamoLeaseStore::new(
@@ -199,8 +200,41 @@ async fn build_stores(config: &Config, hub: &dbmon::api::hub::Hub) -> anyhow::Re
     })
 }
 
+/// 큰 플랜 저장소. 버킷이 설정되지 않았으면 `None` 이고 150KB 를 넘는 플랜은 버린다.
+///
+/// DynamoDB 의 로컬 엔드포인트 재지정을 물려받지 않는다 — S3 요청이 DynamoDB Local 로 간다.
+async fn build_plan_blobs(config: &Config) -> Option<Arc<dyn dbmon_core::ports::PlanBlobStore>> {
+    let bucket = config.storage.plan_bucket()?;
+    let store = Arc::new(
+        dbmon::aws::plan_blobs::S3PlanBlobStore::connect(
+            &config.aws.region,
+            bucket,
+            &config.aws.account_id,
+        )
+        .await,
+    );
+    // **기동을 막지 않는다.** 플랜은 부수 정보라 S3 가 안 돼도 수집은 돌아야 한다.
+    if config.role.runs_collector() {
+        let (store, bucket) = (Arc::clone(&store), bucket.to_string());
+        tokio::spawn(async move {
+            match store.probe().await {
+                Ok(()) => tracing::info!(%bucket, "플랜 버킷 확인됨"),
+                Err(e) => tracing::error!(
+                    %bucket,
+                    error = %telemetry::Scrubbed(&e),
+                    "플랜 버킷에 쓸 수 없다 — 150KB 를 넘는 플랜은 저장되지 않는다. AccessDenied 면 \
+                     태스크 서브넷의 라우트 테이블에 S3 게이트웨이 엔드포인트가 있는지 먼저 본다"
+                ),
+            }
+        });
+    }
+    Some(store)
+}
+
 /// 조립된 저장소들. 인자 5개를 넘기는 대신 묶는다.
 struct Stores {
+    /// 150KB 를 넘는 플랜 본문. 수집기가 쓰고 API 가 읽는다.
+    plan_blobs: Option<Arc<dyn dbmon_core::ports::PlanBlobStore>>,
     slow_query: Arc<dbmon::store::AppSlowQueryStore>,
     lease: Arc<dbmon::store::lease::DynamoLeaseStore>,
     /// 정지 스코프. **API 와 리더 루프가 같은 것을 본다** — 그래서 어느 워커에서
@@ -1109,6 +1143,7 @@ impl CollectTasks {
 #[derive(Clone)]
 struct CollectDeps {
     store: Arc<dbmon::store::AppSlowQueryStore>,
+    plan_blobs: Option<Arc<dyn dbmon_core::ports::PlanBlobStore>>,
     /// 등록부. **첫 판정을 여기 쓴다** — `Pending` → `Collecting`/`Unreachable`.
     ///
     /// 탐색은 `Pending` 으로만 등록하므로, 붙어 본 결과를 아무도 쓰지 않으면 인스턴스가
@@ -1304,7 +1339,8 @@ fn spawn_instance_collector(
             deps.store.clone(),
             SystemClock,
             params,
-        );
+        )
+        .with_plan_blobs(deps.plan_blobs.clone());
         // **리스 epoch 를 계승한다.** 이게 없으면 저장되는 모든 레코드의
         // `owner_epoch` 가 `None` 이고, F4 고아 판정의 펜싱 근거가 비어 있다.
         // `restore` 는 이 배선이 생길 때까지 비테스트 호출부가 없었다.
@@ -1422,6 +1458,8 @@ fn spawn_instance_collector(
                         deep_probed = stats.deep_probed,
                         plan_over_limit = stats.deep_probe_skipped,
                         plan_over_budget = stats.plan_budget_exceeded,
+                        plans_offloaded = stats.plans_offloaded,
+                        plan_offload_failed = stats.plan_offload_failed,
                         "수집 tick"
                     );
                 }
@@ -1539,6 +1577,7 @@ fn spawn_leader_loop(
     let config = Arc::new(config.clone());
     let collect_deps = CollectDeps {
         store: Arc::clone(&stores.slow_query),
+        plan_blobs: stores.plan_blobs.clone(),
         registry: Arc::clone(&stores.registry),
         hub,
         auth,
@@ -2429,6 +2468,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             let shared_config = Arc::new(config.clone());
             api_state = Some(dbmon::api::ApiState {
                 store: Arc::clone(&stores.slow_query),
+                plan_blobs: stores.plan_blobs.clone(),
                 registry: Arc::clone(&stores.registry),
                 policy: auth_policy(&config, bind_is_loopback),
                 // 프로세스마다 다른 키. 재시작하면 기존 커서가 무효해지고, 그게
@@ -2480,6 +2520,9 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 // 허용을 눌러야 실제로 꺼진다.
                 allow_auth_disable: config.http.allow_auth_disable,
                 metrics: build_metrics(&config),
+                os_metrics: Arc::new(dbmon::api::os_metrics::OsMetricsService::new(
+                    config.aws.account_id.clone(),
+                )),
                 worker_id: worker_id.clone(),
                 // 이 프로세스가 수집 루프를 도는가. `role=api` 워커는 제어를 받지
                 // 않는다 — 플래그가 프로세스 원자값이라 수집 워커가 모른다.

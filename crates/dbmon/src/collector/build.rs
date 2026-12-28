@@ -32,9 +32,13 @@ use dbmon_normalize::{DIGEST_ALGO_VERSION, StatementType, normalize};
 /// 저장할 실행계획 JSON 의 상한.
 ///
 /// DynamoDB 항목 상한이 400KB 다. 한 레코드에는 계획 말고도 SQL·다이제스트·통계가
-/// 들어가므로 계획 하나에 그 절반 이상을 주지 않는다. 넘으면 **계획만 버리고 레코드는
-/// 저장한다** — 계획 때문에 슬로우 쿼리 자체를 잃는 것이 훨씬 나쁘다.
+/// 들어가므로 계획 하나에 그 절반 이상을 주지 않는다. 넘으면 **계획만 떼고 레코드는
+/// 저장한다** — 계획 때문에 슬로우 쿼리 자체를 잃는 것이 훨씬 나쁘다. 뗀 계획은
+/// [`OversizedPlan`] 으로 넘기고, 버킷이 설정돼 있으면 수집기가 S3 에 둔다.
 const MAX_PLAN_BYTES: usize = 150 * 1024;
+
+/// 오프로드할 플랜의 상한. 화면이 통째로 받아 그리므로 S3 에도 무한정 두지 않는다.
+const MAX_OFFLOAD_PLAN_BYTES: usize = 8 * 1024 * 1024;
 
 use crate::mysql::IS_PROCESSLIST_INFO_MAX_BYTES;
 
@@ -75,6 +79,16 @@ pub struct BuildOutcome {
     pub plan_redactions: usize,
     /// 플랜 파싱이 실패했다.
     pub plan_parse_failed: bool,
+    /// 레코드에 담기에 너무 커서 뗀 플랜. 레코드에는 `too_large` 사유가 들어 있다.
+    pub oversized_plan: Option<OversizedPlan>,
+}
+
+/// 레코드 밖에 둘 플랜. **마스킹이 끝난 본문이다.**
+#[derive(Debug, Clone, PartialEq)]
+pub struct OversizedPlan {
+    pub json: String,
+    /// 본문 저장에 성공하면 레코드에 넣을 묶음. `s3_key` 만 비어 있다.
+    pub bundle: PlanBundle,
 }
 
 pub fn build(input: CaptureInput<'_>) -> BuildOutcome {
@@ -142,34 +156,48 @@ pub fn build(input: CaptureInput<'_>) -> BuildOutcome {
     // ── 실행계획 ───────────────────────────────────────────────────────────
     let mut plan_redactions = 0;
     let mut plan_parse_failed = false;
+    let mut oversized_plan = None;
     let plan = match plan_json {
         Some(raw) => match dbmon_planparse::parse(raw, tracked.schema_name.as_deref()) {
             Ok(parsed) if parsed.normalized_json.len() > MAX_PLAN_BYTES => {
-                // **계획만 버린다, 레코드는 남긴다.**
+                // **계획만 뗀다, 레코드는 남긴다.**
                 //
                 // DynamoDB 항목 상한은 400KB 다. 큰 조인의 `EXPLAIN FORMAT=JSON` 은
                 // 그걸 넘길 수 있고, 그러면 `upsert_merged` 가 실패해 **슬로우 쿼리
                 // 자체가 기록되지 않는다** — 가장 중요한 정보를 부수적인 것 때문에
                 // 잃는다. 계획을 빼면 나머지(SQL·소요시간·검사 행수)는 남는다.
                 //
-                // 버렸다는 사실과 크기를 남긴다. 화면이 "계획 없음" 과 "계획이 너무
-                // 커서 버렸다" 를 구분할 수 있어야 한다.
-                //
-                // S3 오프로드가 원래 계획이었으나(`storage.plan_bucket`) 읽는 코드가
-                // 없어 설정만 존재했다 — 그 설정은 지웠다([17](../../../.claude/docs/17-roadmap-tasks.md)).
-                plan_parse_failed = false;
-                PlanBundle {
+                // 뗐다는 사실과 크기를 남긴다. 화면이 "계획 없음" 과 "계획이 너무
+                // 커서 버렸다" 를 구분할 수 있어야 한다. S3 에 두는 데 성공하면 수집기가
+                // 이 자리를 `OversizedPlan::bundle` 로 바꾼다.
+                plan_redactions = parsed.redactions;
+                let size = parsed.normalized_json.len();
+                let dropped = PlanBundle {
                     source: PlanSource::None,
                     error: Some(format!(
                         "too_large:{}KB>{}KB",
-                        parsed.normalized_json.len() / 1024,
+                        size / 1024,
                         MAX_PLAN_BYTES / 1024
                     )),
                     tree_text: None,
                     // 참조 테이블은 남긴다 — 작고, 다이제스트 사전이 쓴다.
-                    referenced_tables: parsed.referenced_tables,
+                    referenced_tables: parsed.referenced_tables.clone(),
                     ..Default::default()
+                };
+                if size <= MAX_OFFLOAD_PLAN_BYTES {
+                    oversized_plan = Some(OversizedPlan {
+                        json: parsed.normalized_json,
+                        bundle: PlanBundle {
+                            format_version: Some(parsed.format.as_str().to_string()),
+                            tree_text: plan_tree,
+                            source: plan_source,
+                            fingerprint: Some(parsed.fingerprint),
+                            referenced_tables: parsed.referenced_tables,
+                            ..Default::default()
+                        },
+                    });
                 }
+                dropped
             }
             Ok(parsed) => {
                 plan_redactions = parsed.redactions;
@@ -294,6 +322,7 @@ pub fn build(input: CaptureInput<'_>) -> BuildOutcome {
         masking_degraded,
         plan_redactions,
         plan_parse_failed,
+        oversized_plan,
     }
 }
 
@@ -452,6 +481,7 @@ mod tests {
             availability_zone: None,
             instance_class: None,
             allocated_storage_gb: None,
+            monitoring_interval_secs: None,
             is_cluster_writer: true,
             iam_auth_enabled: true,
             tags: Default::default(),

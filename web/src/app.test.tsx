@@ -36,6 +36,7 @@ let pausedThisInstance = false;
 let settingsLoadError: string | null = null;
 /** 락 조회가 실패한 상황 — 오류 코드. */
 let locksError: string | null = null;
+let osOverride: Record<string, unknown> = {};
 /** 목록의 쿼리가 행 락 대기 중에 관측된 상황(블로커가 붙어 있다). */
 let lockVictim = false;
 /** 화면이 보낸 요청. **묻지 말아야 할 것을 묻지 않았는지** 보려고 남긴다. */
@@ -87,6 +88,36 @@ const BLOCKER_STATEMENTS = [
   "SELECT * FROM orders WHERE id = ? FOR UPDATE",
   "UPDATE orders SET memo = ? WHERE id = ?",
 ];
+const OS_METRICS = {
+  instance_id: INSTANCE,
+  status: "ok",
+  failed: null,
+  interval_secs: 60,
+  from_ms: NOW_MS - 900_000,
+  to_ms: NOW_MS,
+  truncated: false,
+  timestamps_ms: [NOW_MS - 60_000, NOW_MS],
+  series: [
+    { group: "CPU·부하", name: "cpu.total", label: "CPU 전체", unit: "percent", values: [91.5, 12] },
+    { group: "디스크 rdsdev", name: "disk.rdsdev.await", label: "I/O 대기 시간", unit: "milliseconds", values: [null, 0.9] },
+  ],
+  latest: {
+    at_ms: NOW_MS,
+    uptime: "3 days, 01:02:03",
+    vcpus: 2,
+    memory_total_bytes: 2 * 1024 ** 3,
+    processes: [
+      { name: "mysqld: ib_log", id: 996, tgid: 993, cpu_pct: 9.5, memory_pct: 27, rss_bytes: 1024, vss_bytes: 2048 },
+      { name: "OS processes", id: null, tgid: null, cpu_pct: 0.1, memory_pct: 1, rss_bytes: 1024, vss_bytes: 2048 },
+    ],
+    file_systems: [
+      { name: "rdsfilesys", mount_point: "/rdsdbdata", total_bytes: 2048, used_bytes: 1024, used_pct: 50, used_inode_pct: 0.1 },
+    ],
+  },
+  foreign_events: 0,
+  unparsed_events: 0,
+};
+
 const LOCKS = {
   instance_id: INSTANCE,
   captured_at_ms: NOW_MS,
@@ -177,6 +208,9 @@ function fakeBackend(input: RequestInfo | URL): Promise<Response> {
     }
     return Promise.resolve(json(LOCKS));
   }
+  if (url.startsWith(`/api/instances/${encodeURIComponent(INSTANCE)}/os-metrics`)) {
+    return Promise.resolve(json({ ...OS_METRICS, ...osOverride }));
+  }
   if (url.startsWith("/api/instances")) {
     return Promise.resolve(
       json([
@@ -193,6 +227,7 @@ function fakeBackend(input: RequestInfo | URL): Promise<Response> {
           port: 3306,
           instance_class: "db.t4g.micro",
           allocated_storage_gb: 20,
+          monitoring_interval_secs: 60,
           cluster_id: null,
           is_cluster_writer: false,
           iam_auth_enabled: false,
@@ -445,6 +480,7 @@ beforeEach(() => {
   pausedThisInstance = false;
   settingsLoadError = null;
   locksError = null;
+  osOverride = {};
   lockVictim = false;
   requested = [];
   FakeSocket.install();
@@ -959,5 +995,34 @@ describe("인스턴스 락 탭", () => {
     await renderApp(LOCKS_PATH);
     expect(await screen.findByText(/모니터링 계정을 거부했다/)).toBeDefined();
     expect(screen.getByText("target_forbidden")).toBeDefined();
+  });
+});
+
+describe("인스턴스 OS 지표 탭", () => {
+  const OS_PATH = `/instance?instance=${encodeURIComponent(INSTANCE)}&tab=os`;
+
+  it("계열의 최댓값과 프로세스·파일시스템을 보여 주고, CloudWatch 메트릭은 묻지 않는다", async () => {
+    await renderApp(OS_PATH);
+    expect(await screen.findByText("mysqld: ib_log")).toBeDefined();
+    expect(screen.getByText("최대 91.5%")).toBeDefined();
+    expect(screen.getByRole("heading", { name: "디스크 rdsdev" })).toBeDefined();
+    expect(screen.getByText("/rdsdbdata")).toBeDefined();
+    expect(screen.getByText("합계")).toBeDefined();
+    expect(requested.some((u) => u.startsWith("/api/metrics/instance"))).toBe(false);
+
+    fireEvent.change(screen.getByLabelText("OS 지표 범위"), { target: { value: "60" } });
+    await waitFor(() => expect(requested.some((u) => u.endsWith("os-metrics?minutes=60"))).toBe(true));
+  });
+
+  it("꺼짐과 못 읽음을 다르게 말한다", async () => {
+    osOverride = { status: "disabled", interval_secs: 0, series: [], timestamps_ms: [], latest: null };
+    await renderApp(OS_PATH);
+    expect(await screen.findByText(/Enhanced Monitoring 이 꺼져 있다/)).toBeDefined();
+    cleanup();
+
+    osOverride = { ...osOverride, status: "failed", failed: "접근 거부" };
+    await renderApp(OS_PATH);
+    expect(await screen.findByText(/로그를 읽지 못했다/)).toBeDefined();
+    expect(screen.getByText("접근 거부")).toBeDefined();
   });
 });

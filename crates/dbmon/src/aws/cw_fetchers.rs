@@ -72,34 +72,44 @@ impl MetricFetchers {
         if let Some(hit) = cache.get(&key) {
             return Arc::clone(hit);
         }
-        let aws_region = aws_config::Region::new(region.to_string());
-        let sdk = match role_name.filter(|_| account != self.own_account) {
-            None => {
-                aws_config::defaults(BehaviorVersion::latest())
-                    .region(aws_region)
-                    .load()
-                    .await
-            }
-            Some(role) => {
-                let role_arn = format!("arn:aws:iam::{account}:role/{role}");
-                let provider = aws_config::sts::AssumeRoleProvider::builder(role_arn.clone())
-                    .session_name("dbmon-metrics")
-                    // 탐색과 **같은 값**이어야 한다 — 신뢰 정책은 역할 하나에 걸린다.
-                    .external_id(super::ASSUME_ROLE_EXTERNAL_ID)
-                    .region(aws_region.clone())
-                    .build()
-                    .await;
-                tracing::info!(role = %role_arn, %region, "크로스 계정 CloudWatch 클라이언트");
-                aws_config::defaults(BehaviorVersion::latest())
-                    .region(aws_region)
-                    .credentials_provider(provider)
-                    .load()
-                    .await
-            }
-        };
+        let sdk = sdk_for_target(&self.own_account, account, region, role_name).await;
         let fetcher = Arc::new(MetricFetcher::new(aws_sdk_cloudwatch::Client::new(&sdk)));
         tracing::info!(%account, %region, "CloudWatch 클라이언트를 만들었다");
         cache.insert(key, Arc::clone(&fetcher));
         fetcher
+    }
+}
+
+/// 이 `(계정, 리전)` 을 읽을 SDK 설정. 다른 계정이고 역할이 있으면 그 역할을 맡는다.
+pub(super) async fn sdk_for_target(
+    own_account: &str,
+    account: &str,
+    region: &str,
+    role_name: Option<&str>,
+) -> aws_config::SdkConfig {
+    let aws_region = aws_config::Region::new(region.to_string());
+    match role_name.filter(|_| account != own_account) {
+        None => {
+            aws_config::defaults(BehaviorVersion::latest())
+                .region(aws_region)
+                .load()
+                .await
+        }
+        Some(role) => {
+            let role_arn = format!("arn:aws:iam::{account}:role/{role}");
+            let provider = aws_config::sts::AssumeRoleProvider::builder(role_arn.clone())
+                .session_name("dbmon-metrics")
+                // 탐색과 **같은 값**이어야 한다 — 신뢰 정책은 역할 하나에 걸린다.
+                .external_id(super::ASSUME_ROLE_EXTERNAL_ID)
+                .region(aws_region.clone())
+                .build()
+                .await;
+            tracing::info!(role = %role_arn, %region, "크로스 계정 CloudWatch 클라이언트");
+            aws_config::defaults(BehaviorVersion::latest())
+                .region(aws_region)
+                .credentials_provider(provider)
+                .load()
+                .await
+        }
     }
 }

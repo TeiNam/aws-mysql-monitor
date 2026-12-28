@@ -51,6 +51,50 @@ impl Clock for FakeClock {
     }
 }
 
+// ── PlanBlobStore ───────────────────────────────────────────────────────────
+
+/// 인메모리 플랜 본문 저장소. `fail_puts` 로 S3 실패 경로를 만든다.
+#[derive(Default)]
+pub struct FakePlanBlobStore {
+    blobs: Mutex<BTreeMap<String, String>>,
+    fail_puts: AtomicBool,
+}
+
+impl FakePlanBlobStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn fail_puts(&self, on: bool) {
+        self.fail_puts.store(on, Ordering::SeqCst);
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        self.blobs.lock().unwrap().keys().cloned().collect()
+    }
+}
+
+#[async_trait]
+impl crate::ports::PlanBlobStore for FakePlanBlobStore {
+    async fn put(&self, key: &str, json: &str) -> Result<()> {
+        if self.fail_puts.load(Ordering::SeqCst) {
+            return Err(DomainError::Unavailable {
+                dependency: "fake-plan-blobs",
+                reason: "injected".into(),
+            });
+        }
+        self.blobs
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), json.to_string());
+        Ok(())
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.blobs.lock().unwrap().get(key).cloned())
+    }
+}
+
 // ── SlowQueryStore ──────────────────────────────────────────────────────────
 
 #[derive(Default)]

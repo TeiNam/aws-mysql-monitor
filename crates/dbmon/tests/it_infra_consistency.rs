@@ -450,6 +450,13 @@ fn the_install_guide_matches_the_iam_policies() {
             assert!(doc.contains(sid), "iam.tf 의 `{sid}` 를 {name} 이 빠뜨렸다");
         }
 
+        // `iam.tf` 는 git 밖에 있어 따로 고친다 — 여기서는 공개 문서만 단정한다.
+        assert!(
+            doc.contains("\"EnhancedMonitoringRead\"")
+                && doc.contains("log-group:RDSOSMetrics:log-stream:*"),
+            "{name} 에 OS 지표 탭의 로그 읽기 권한이 없거나 그룹이 넓어졌다"
+        );
+
         // **기능을 끄는 정책이 다시 들어오지 않게 한다.**
         //
         // 본문 어디에 그 문자열이 있는지가 아니라 **정책 블록 안에** 있는지를 본다 —
@@ -474,23 +481,39 @@ fn the_install_guide_matches_the_iam_policies() {
 
         // **쓸 수 없는 권한이 다시 들어오지 않게 한다.**
         //
-        // `KmsUse` 의 `kms:ViaService` 에 S3 가 있었지만 이 롤에는 **S3 액션이 하나도
-        // 없다**(플랜 오프로드를 지웠다). 쓸 수 없는 경로를 열어 두면 침해 시 열람 범위만
-        // 넓어진다 — 같은 정책이 `Scan` 을 막는 것과 같은 이유다.
+        // `kms:ViaService` 의 S3 경로는 플랜 객체 권한과 **함께** 있을 때만 쓸모가 있다. 한쪽만
+        // 있으면 침해 시 열람 범위만 넓어진다 — 같은 정책이 `Scan` 을 막는 것과 같은 이유다.
         if let Some(iam) = &iam {
             assert!(
-                !iam.contains("s3.${var.region}.amazonaws.com"),
-                "iam.tf 의 KmsUse 에 S3 경로가 다시 들어왔다 — 이 롤에는 S3 액션이 없다"
+                !iam.contains("s3.${var.region}.amazonaws.com") || iam.contains("s3:PutObject"),
+                "iam.tf 에 S3 액션 없이 KMS 의 S3 경로만 열려 있다"
             );
         }
-        for stmt in doc.split("```").skip(1).step_by(2) {
-            if stmt.contains("kms:ViaService") {
+        let objects = format!("$PLAN_BUCKET/{}*", dbmon_core::slow_query::PLAN_BLOB_PREFIX);
+        for block in doc.split("```").skip(1).step_by(2) {
+            if block.contains("\"s3.$AWS_REGION.amazonaws.com\"") {
                 assert!(
-                    !stmt.contains("s3."),
-                    "{name} 의 KmsUse 예시에 S3 경로가 있다 — 앱은 S3 를 쓰지 않는다"
+                    block.contains(&objects),
+                    "{name} 의 플랜 버킷 권한이 코드가 쓰는 접두(`{objects}`)로 좁혀지지 않았다"
                 );
             }
         }
+
+        // **버킷은 VPC 엔드포인트로만 열리고, 만료 규칙이 코드가 쓰는 접두에 걸린다.**
+        assert!(
+            doc.contains("\"StringNotEquals\": { \"aws:SourceVpce\"")
+                && doc.contains("RestrictPublicBuckets=true"),
+            "{name} 의 플랜 버킷 예시가 VPC 밖이나 공개 접근을 막지 않는다"
+        );
+        let rule = format!(
+            "\"Prefix\":\"{}\"}},\"Expiration\":{{\"Days\":40}}",
+            dbmon_core::slow_query::PLAN_BLOB_PREFIX
+        );
+        assert!(
+            doc.contains(&rule),
+            "{name} 의 수명주기 규칙이 코드의 접두와 다르다 — 객체가 영구히 남는다"
+        );
+        const { assert!(dbmon_core::HOT_TTL_DAYS < 40, "항목이 객체보다 오래 산다") };
 
         // Aurora 를 살리는 두 가지.
         assert!(
