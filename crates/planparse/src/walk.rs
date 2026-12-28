@@ -21,6 +21,10 @@ pub struct PlanNode {
     /// 이 노드를 담고 있던 부모 키 (`table`, `nested_loop`, `union_result` …).
     pub role: String,
     pub table_name: Option<String>,
+    /// v2 만 준다. v1 은 조건식에서 추정한다([`schema_hints`]).
+    pub schema_name: Option<String>,
+    /// v2 의 파생 테이블·CTE. `table_name` 이 별칭뿐이고 `schema_name` 이 없다.
+    pub is_derived: bool,
     pub access_type: Option<String>,
     pub key: Option<String>,
     pub possible_keys: Vec<String>,
@@ -39,9 +43,11 @@ pub struct PlanNode {
 impl PlanNode {
     /// 실제 테이블 접근인가 (가상 테이블·연산 노드가 아닌가).
     pub fn is_real_table(&self) -> bool {
-        self.table_name
-            .as_deref()
-            .is_some_and(|t| !is_pseudo_table(t))
+        !self.is_derived
+            && self
+                .table_name
+                .as_deref()
+                .is_some_and(|t| !is_pseudo_table(t))
     }
 }
 
@@ -52,7 +58,10 @@ pub fn is_pseudo_table(name: &str) -> bool {
 /// 마스킹된 플랜 JSON 을 순회해 노드를 모은다.
 pub fn collect_nodes(masked_plan: &Value) -> Vec<PlanNode> {
     let mut out = Vec::new();
-    visit(masked_plan, "root", 0, &mut out);
+    // 8.4 의 v2 는 계획 노드가 루트이고 9.7 은 `query_plan` 으로 감싼다. 감싼 것을 벗겨야
+    // 같은 계획이 업그레이드 뒤에도 같은 깊이·같은 지문을 갖는다.
+    let root = masked_plan.get("query_plan").unwrap_or(masked_plan);
+    visit(root, "root", 0, &mut out);
     out
 }
 
@@ -81,16 +90,57 @@ fn visit(v: &Value, role: &str, depth: u32, out: &mut Vec<PlanNode>) {
     }
 }
 
+/// v2 의 접근 방식을 v1 이름(`ALL`·`ref`·`range` …)으로 바꾼다. v1 노드는 그대로 둔다.
+///
+/// v2 는 인덱스를 쓰면 조회든 전체 스캔이든 모두 `access_type: "index"` 이고, 구분은
+/// `index_access_type` 이 한다. v1 의 `index` 는 **전체 스캔**이라 그대로 읽으면 PK 조회가
+/// 전체 인덱스 스캔으로 보인다.
+fn access_type_of(map: &serde_json::Map<String, Value>) -> Option<String> {
+    let access = str_of(map, "access_type")?;
+    if !map.contains_key("operation") {
+        return Some(access);
+    }
+    let kind = str_of(map, "index_access_type");
+    let single_row =
+        str_of(map, "operation").is_some_and(|operation| operation.starts_with("Single-row"));
+    let name = match (access.as_str(), kind.as_deref()) {
+        ("table", _) => "ALL",
+        ("index", Some("index_scan")) => "index",
+        ("index", Some("index_lookup")) if single_row => "eq_ref",
+        ("index", Some("index_lookup")) => "ref",
+        ("index", Some("index_range_scan" | "index_skip_scan" | "group_index_skip_scan")) => {
+            "range"
+        }
+        // 모르는 방식은 원래 이름을 남긴다 — 아는 것으로 뭉개면 틀린 경고가 나온다.
+        ("index", Some(other)) => other,
+        (other, _) => other,
+    };
+    Some(name.to_string())
+}
+
+/// 비어 있으면 v2 의 이름으로 다시 찾는다.
+fn or_v2(v1: Vec<String>, map: &serde_json::Map<String, Value>, v2_key: &str) -> Vec<String> {
+    if v1.is_empty() {
+        str_vec(map, v2_key)
+    } else {
+        v1
+    }
+}
+
 fn node_from(map: &serde_json::Map<String, Value>, role: &str, depth: u32) -> PlanNode {
+    let schema_name = str_of(map, "schema_name");
     PlanNode {
+        is_derived: map.contains_key("operation") && schema_name.is_none(),
+        schema_name,
         depth,
         role: role.to_string(),
         table_name: str_of(map, "table_name"),
-        access_type: str_of(map, "access_type"),
-        key: str_of(map, "key"),
+        access_type: access_type_of(map),
+        key: str_of(map, "key").or_else(|| str_of(map, "index_name")),
         possible_keys: str_vec(map, "possible_keys"),
-        used_key_parts: str_vec(map, "used_key_parts"),
-        rows_examined_per_scan: u64_of(map, "rows_examined_per_scan"),
+        used_key_parts: or_v2(str_vec(map, "used_key_parts"), map, "key_columns"),
+        rows_examined_per_scan: u64_of(map, "rows_examined_per_scan")
+            .or_else(|| u64_of(map, "estimated_rows")),
         rows_produced_per_join: u64_of(map, "rows_produced_per_join"),
         filtered_pct: f64_of(map, "filtered"),
         using_filesort: bool_of(map, "using_filesort"),
@@ -223,6 +273,8 @@ mod tests {
     #[test]
     fn schema_extracted_from_masked_condition() {
         let nodes = vec![PlanNode {
+            schema_name: None,
+            is_derived: false,
             depth: 1,
             role: "table".into(),
             table_name: Some("u".into()),

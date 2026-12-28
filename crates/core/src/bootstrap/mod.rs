@@ -72,8 +72,9 @@ impl AuthMethod {
     pub fn expected_plugin(self) -> &'static str {
         match self {
             Self::IamDbAuth => "AWSAuthenticationPlugin",
-            // RDS MySQL 8.0/8.4 의 기본 플러그인.
-            Self::Password => "mysql_native_password",
+            // 플러그인을 지정하지 않은 `CREATE USER` 의 기본값. `mysql_native_password` 는
+            // 9.7 에서 제거됐다.
+            Self::Password => "caching_sha2_password",
         }
     }
 }
@@ -1139,7 +1140,7 @@ mod tests {
     #[test]
     fn password_mode_refuses_a_preexisting_account() {
         let current = CurrentState {
-            auth_plugin: Some("mysql_native_password".into()),
+            auth_plugin: Some("caching_sha2_password".into()),
             ..fully_granted()
         };
         let pw_desired = Desired {

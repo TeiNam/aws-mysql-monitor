@@ -375,8 +375,8 @@ mod tests {
         assert!(aurora84.is_supported(Engine::AuroraMysql));
         assert_eq!(aurora84.binary_log_status_stmt(), "SHOW BINARY LOG STATUS");
 
-        // RDS MySQL 8.4.x (실제 목록: 8.4.6 … 8.4.11)
-        for raw in ["8.4.6", "8.4.11"] {
+        // RDS MySQL 8.4.x (실제 목록: 8.4.6 … 8.4.11) 과 9.7 LTS
+        for raw in ["8.4.6", "8.4.11", "9.7.4"] {
             let v = EngineVersion::parse(raw).expect(raw);
             assert!(v.supports_explain_json_v2(), "{raw}");
             assert!(v.is_supported(Engine::Mysql), "{raw}");

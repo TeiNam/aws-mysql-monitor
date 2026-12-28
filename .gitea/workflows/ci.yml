@@ -125,6 +125,15 @@ jobs:
         options: >-
           --health-cmd="mysqladmin ping -h127.0.0.1 -uroot -pdbmon-local-root"
           --health-interval=5s --health-timeout=5s --health-retries=20
+      # RDS for MySQL 9.7 의 커뮤니티 기반. 8.4 와 같은 테스트를 이 서버에도 돌린다.
+      mysql97:
+        image: public.ecr.aws/docker/library/mysql:9.7
+        env:
+          MYSQL_ROOT_PASSWORD: dbmon-local-root
+          MYSQL_DATABASE: shop
+        options: >-
+          --health-cmd="mysqladmin ping -h127.0.0.1 -uroot -pdbmon-local-root"
+          --health-interval=5s --health-timeout=5s --health-retries=20
       # 저장소 통합 테스트용. AWS 자격증명이 필요 없다.
       dynamodb:
         image: public.ecr.aws/aws-dynamodb-local/aws-dynamodb-local:latest
@@ -147,9 +156,10 @@ jobs:
           set -euo pipefail
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends socat mysql-client >/dev/null
-          for pair in 13306:mysql84:3306 13307:mysql84wide:3306 13308:mysql80:3306 18000:dynamodb:8000; do
+          for pair in 13306:mysql84:3306 13307:mysql84wide:3306 13308:mysql80:3306 13309:mysql97:3306 18000:dynamodb:8000; do
             IFS=: read -r lport host rport <<< "$pair"
             nohup socat "TCP-LISTEN:$lport,bind=127.0.0.1,fork,reuseaddr" "TCP:$host:$rport" >/dev/null 2>&1 &
+            echo $! > "/tmp/socat-$lport.pid"
           done
 
       - name: MySQL 시드
@@ -157,7 +167,7 @@ jobs:
           set -euo pipefail
           m() { mysql -h127.0.0.1 -P"$1" -uroot -pdbmon-local-root "${@:2}"; }
 
-          for port in 13306 13307 13308; do
+          for port in 13306 13307 13308 13309; do
             for _ in $(seq 1 40); do m "$port" -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
             for f in local/seed/*.sql; do m "$port" -D shop < "$f"; done
           done
@@ -170,6 +180,16 @@ jobs:
       - run: cargo test --workspace --locked
         env:
           DBMON_REQUIRE_DYNAMO: "1"
+
+      # 테스트가 보는 13306 을 9.7 로 바꿔 잇는다. 연결이 안 되면 테스트가 건너뛰므로 버전을 먼저 본다.
+      - name: MySQL 9.7 로 통합 테스트 다시 돌리기
+        run: |
+          set -euo pipefail
+          kill "$(cat /tmp/socat-13306.pid)"
+          nohup socat TCP-LISTEN:13306,bind=127.0.0.1,fork,reuseaddr TCP:mysql97:3306 >/dev/null 2>&1 &
+          sleep 1
+          mysql -h127.0.0.1 -P13306 -uroot -pdbmon-local-root -NBe "SELECT VERSION()" | grep '^9\.7\.'
+          cargo test -p dbmon --locked --test it_collector --test it_injection --test it_locks --test m1_capture
 
   # ── 문서 링크 ─────────────────────────────────────────────────────────────
   docs:

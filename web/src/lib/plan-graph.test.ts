@@ -292,11 +292,12 @@ describe("빠뜨리지 않는다", () => {
     };
     const ref = { table: { table_name: "r", access_type: "ref" } };
     expect(scans(block(1, { nested_loop: [{ table: derived }, ref] }))).toEqual(["t"]);
-    const inputs = ["<temporary>", "a"].map((name) => ({
-      operation: `Table scan on ${name}`,
-      table_name: name,
-      access_type: "table",
-    }));
+    // v2 는 실제 테이블에만 schema_name 을 붙인다. 파생 테이블 `d` 는 이름만으로는 모른다.
+    const inputs = [
+      { table_name: "<temporary>" },
+      { table_name: "d" },
+      { table_name: "a", schema_name: "shop" },
+    ].map((t) => ({ operation: `Table scan on ${t.table_name}`, access_type: "table", ...t }));
     expect(scans({ operation: "Union", inputs })).toEqual(["a"]);
   });
 

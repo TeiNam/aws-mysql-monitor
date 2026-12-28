@@ -120,7 +120,7 @@ pub fn parse(plan_json: &str, default_schema: Option<&str>) -> Result<ParsedPlan
     }
 
     let referenced_tables = referenced_tables(&nodes, default_schema);
-    let mut warnings = warnings(&nodes);
+    let mut warnings = warnings(&nodes, format);
     // `using_filesort` / `using_temporary_table` 는 **테이블 노드가 아니라**
     // `ordering_operation` · `grouping_operation` · `duplicates_removal` 에 붙는다.
     // 노드만 훑으면 가장 흔한 튜닝 신호 두 개를 통째로 놓친다.
@@ -203,10 +203,16 @@ fn referenced_tables(nodes: &[PlanNode], default_schema: Option<&str>) -> Vec<St
     let mut out: Vec<String> = Vec::new();
     for n in nodes.iter().filter(|n| n.is_real_table()) {
         let table = n.table_name.as_deref().unwrap_or_default();
-        let qualified = hints
-            .iter()
-            .find(|(_, t)| t == table)
-            .map(|(s, t)| format!("{s}.{t}"))
+        let qualified = n
+            .schema_name
+            .as_deref()
+            .map(|s| format!("{s}.{table}"))
+            .or_else(|| {
+                hints
+                    .iter()
+                    .find(|(_, t)| t == table)
+                    .map(|(s, t)| format!("{s}.{t}"))
+            })
             .or_else(|| default_schema.map(|s| format!("{s}.{table}")))
             .unwrap_or_else(|| table.to_string());
         if !out.contains(&qualified) {
@@ -222,7 +228,7 @@ const LOW_FILTERED_PCT: f64 = 10.0;
 /// 선택도 경고를 낼 최소 스캔 행수. 작은 테이블에서는 낮은 선택도가 문제가 아니다.
 const LOW_FILTERED_MIN_ROWS: u64 = 1_000;
 
-fn warnings(nodes: &[PlanNode]) -> Vec<PlanWarning> {
+fn warnings(nodes: &[PlanNode], format: PlanFormat) -> Vec<PlanWarning> {
     let mut out = Vec::new();
     for n in nodes {
         if !n.is_real_table() {
@@ -252,7 +258,11 @@ fn warnings(nodes: &[PlanNode]) -> Vec<PlanWarning> {
                 table: table.clone(),
             });
         }
-        if n.possible_keys.is_empty() && n.access_type.as_deref() == Some("ALL") {
+        // v2 는 후보 인덱스를 알려 주지 않는다. 비어 있다고 "없다" 고 말하면 안 된다.
+        if format != PlanFormat::JsonV2
+            && n.possible_keys.is_empty()
+            && n.access_type.as_deref() == Some("ALL")
+        {
             out.push(PlanWarning::NoPossibleKeys {
                 table: table.clone(),
             });
@@ -293,8 +303,10 @@ fn scan_operation_flags(v: &serde_json::Value) -> (bool, bool) {
     fn scan(v: &serde_json::Value, fs: &mut bool, tmp: &mut bool) {
         match v {
             serde_json::Value::Object(m) => {
-                *fs |= truthy(m.get("using_filesort"));
-                *tmp |= truthy(m.get("using_temporary_table"));
+                // v2 는 플래그 대신 정렬·구체화가 **노드 자체**다.
+                let access = m.get("access_type").and_then(|a| a.as_str());
+                *fs |= truthy(m.get("using_filesort")) || access == Some("sort");
+                *tmp |= truthy(m.get("using_temporary_table")) || access == Some("materialize");
                 for child in m.values() {
                     scan(child, fs, tmp);
                 }
@@ -541,5 +553,74 @@ mod tests {
     fn deeply_nested_json_does_not_panic() {
         let deep = format!("{}{}{}", "{\"a\":".repeat(200), "1", "}".repeat(200));
         let _ = parse(&deep, None);
+    }
+
+    /// 9.7.4 형식(`query_plan` 래퍼)과 8.4 형식(래퍼 없음)이 **같은 뜻으로 읽혀야** 한다.
+    #[test]
+    fn v2_access_is_read_with_or_without_the_wrapper() {
+        let scan = |table: &str| {
+            serde_json::json!({
+                "operation": format!("Table scan on {table}"), "access_type": "table",
+                "table_name": table, "schema_name": "shop", "estimated_rows": 60011.0
+            })
+        };
+        let lookup = |operation: &str, kind: &str, index: &str| {
+            serde_json::json!({
+                "operation": operation, "access_type": "index", "index_access_type": kind,
+                "table_name": "customers", "schema_name": "crm", "index_name": index,
+                "key_columns": ["id"], "estimated_rows": 1.0
+            })
+        };
+        let plan = |index: &str| {
+            serde_json::json!({
+                "operation": "Sort: id", "access_type": "sort", "inputs": [
+                    scan("orders"),
+                    lookup("Single-row index lookup on c using PRIMARY", "index_lookup", index),
+                    lookup("Index lookup on c using ix", "index_lookup", "ix"),
+                    lookup("Index range scan on c using ix", "index_range_scan", "ix"),
+                    {"operation": "Table scan on d", "access_type": "table", "table_name": "d",
+                     "inputs": [{"operation": "Materialize", "access_type": "materialize"}]}
+                ]
+            })
+        };
+        let bare = parse(&plan("PRIMARY").to_string(), Some("shop")).unwrap();
+        let access: Vec<_> = bare
+            .nodes
+            .iter()
+            .map(|n| n.access_type.as_deref().unwrap_or("-"))
+            .collect();
+        assert_eq!(access, ["ALL", "eq_ref", "ref", "range", "ALL"]);
+        assert_eq!(bare.referenced_tables, ["crm.customers", "shop.orders"]);
+        assert_eq!(bare.max_rows_examined, Some(60011));
+        assert_eq!(
+            bare.warnings,
+            [
+                PlanWarning::FullTableScan {
+                    table: "orders".into(),
+                    rows: Some(60011)
+                },
+                PlanWarning::NoIndexUsed {
+                    table: "orders".into()
+                },
+                PlanWarning::Filesort,
+                PlanWarning::TemporaryTable,
+            ]
+        );
+
+        let wrapped = serde_json::json!({
+            "query": "select 1", "query_plan": plan("PRIMARY"),
+            "query_type": "select", "json_schema_version": "2.0"
+        });
+        let wrapped = parse(&wrapped.to_string(), Some("shop")).unwrap();
+        assert_eq!(wrapped.fingerprint, bare.fingerprint);
+        assert!(
+            wrapped
+                .normalized_json
+                .contains(r#""json_schema_version":"2.0""#)
+        );
+
+        // 인덱스만 바뀌어도 지문이 달라야 계획이 바뀐 것을 안다.
+        let other = parse(&plan("ix_email").to_string(), Some("shop")).unwrap();
+        assert_ne!(other.fingerprint, bare.fingerprint);
     }
 }

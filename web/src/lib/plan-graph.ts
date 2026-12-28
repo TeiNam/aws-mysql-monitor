@@ -399,7 +399,7 @@ export function parsePlan(json: string): PlanGraph | null {
       ...(rows === null ? {} : { rows }),
       ...(timeMs === null ? {} : { timeMs }),
       ...(key === null ? {} : { key }),
-      ...(access === "table" && table !== null && !table.startsWith("<") ? { fullScan: true } : {}),
+      ...(access === "table" && str(node.schema_name) !== null ? { fullScan: true } : {}),
       ...(conditions.length === 0 ? {} : { condition: conditions.join(" · ") }),
     });
 

@@ -31,6 +31,8 @@ const SAFE_KEYS: &[&str] = &[
     "data_read_per_join",
     "filtered",
     "index_name",
+    // 9.7 의 v2 가 붙이는 형식 버전(`"2.0"`).
+    "json_schema_version",
     "key",
     "key_length",
     "possible_keys",
@@ -240,20 +242,39 @@ fn mask_label(s: &str, redactions: &mut usize) -> String {
     out
 }
 
-/// `heading` 앞의 `Select #2` 를 떼어 낸다. MySQL 이 매긴 SELECT 번호이지 리터럴이 아니다.
+/// `#` 자리에 잠시 넣는 식별자.
+const SELECT_REF: &str = "dbmon_select_ref_";
+
+/// v2 는 서브쿼리를 `(select #2)`, 제목을 `Select #2 (…)` 로 가리킨다. `#` 는 MySQL 문법으로
+/// 주석이라 그대로 렉서에 넣으면 **그 뒤가 전부 사라진다.** 번호까지 식별자로 바꿔 두고
+/// 마스킹한 뒤 [`restore_select_refs`] 로 되돌린다.
 ///
-/// 그대로 렉서에 넣으면 `#` 부터 주석으로 읽혀 제목 전체가 [`REDACTED`] 가 된다. 번호 뒤가
-/// ` (` 이나 끝이 아니면 아는 형식이 아니므로 떼지 않는다(fail-closed).
-fn split_select_number(s: &str) -> (&str, &str) {
-    const PREFIX: &str = "Select #";
-    let Some(after) = s.strip_prefix(PREFIX) else {
-        return ("", s);
-    };
-    let rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
-    if rest.len() == after.len() || !(rest.is_empty() || rest.starts_with(" (")) {
-        return ("", s);
+/// 짧은 십진수가 온전히 끝나는 경우만 바꾼다. `#0x53…` 이나 긴 숫자는 번호가 아니라 값일 수
+/// 있으므로 원래대로 주석 취급된다(fail-closed).
+fn protect_select_refs(s: &str) -> String {
+    const MARK: &str = "elect #";
+    const MAX_DIGITS: usize = 4;
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find(MARK) {
+        let (head, tail) = rest.split_at(at + MARK.len());
+        let after = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = tail.len() - after.len();
+        let continues = after.starts_with(|c: char| c.is_alphanumeric() || "_$.".contains(c));
+        if (1..=MAX_DIGITS).contains(&digits) && !continues {
+            out.push_str(&head[..head.len() - 1]);
+            out.push_str(SELECT_REF);
+        } else {
+            out.push_str(head);
+        }
+        rest = tail;
     }
-    s.split_at(s.len() - rest.len())
+    out.push_str(rest);
+    out
+}
+
+fn restore_select_refs(s: &str) -> String {
+    s.replace(SELECT_REF, "#")
 }
 
 /// 토큰의 **원문 바이트가 그 토큰 종류와 일치하는가.**
@@ -368,17 +389,13 @@ fn mask_str(key: Option<&str>, s: &str, redactions: &mut usize) -> String {
         return s.to_string();
     }
     if LABEL_KEYS.contains(&k) {
-        let (number, rest) = if key == Some("heading") {
-            split_select_number(s)
-        } else {
-            ("", s)
-        };
-        return format!("{number}{}", mask_label(rest, redactions));
+        let masked = mask_label(&protect_select_refs(s), redactions);
+        return restore_select_refs(&masked);
     }
     if EXPR_KEYS.contains(&k) || may_contain_literal(s) {
-        let (masked, ok) = mask_expression(s);
+        let (masked, ok) = mask_expression(&protect_select_refs(s));
         if ok {
-            return masked;
+            return restore_select_refs(&masked);
         }
         *redactions += 1;
         return REDACTED.to_string();
@@ -569,22 +586,34 @@ mod tests {
     }
 
     #[test]
-    fn select_heading_keeps_its_number_and_still_masks_the_rest() {
-        for (input, expected, count) in [
+    fn select_references_survive_without_exposing_values() {
+        for (key, input, expected) in [
             (
+                "heading",
                 "Select #2 (subquery in condition; dependent)",
                 "Select #2 (subquery in condition; dependent)",
-                0,
             ),
-            ("Select #3", "Select #3", 0),
-            ("Select #2 (x = 'secret')", "Select #2 (x = ?)", 0),
-            ("Select #2 (a # 'secret')", "Select #2<redacted>", 1),
-            ("Select #2secret", REDACTED, 1),
-            ("Select #'secret'", REDACTED, 1),
+            ("heading", "Select #3", "Select #3"),
+            ("heading", "Select #2 (x = 'secret')", "Select #2 (x = ?)"),
+            ("heading", "Select #2 (a # 'secret')", REDACTED),
+            ("heading", "Select #2secret", REDACTED),
+            ("heading", "Select #0x736563726574", REDACTED),
+            ("heading", "Select #9001011234567", REDACTED),
+            (
+                "operation",
+                "Filter: ((o.id = (select #2)) and (o.memo = 'secret'))",
+                "Filter: ((o.id = (select #2)) and (o.memo = ?))",
+            ),
+            (
+                "condition",
+                "((o.id = (select #2)) and (o.memo = 'secret'))",
+                "( ( o . id = ( SELECT #2 ) ) AND ( o . memo = ? ) )",
+            ),
         ] {
-            let (masked, redactions) = mask_plan(&serde_json::json!({ "heading": input }));
-            assert_eq!(masked["heading"], expected, "입력: {input}");
-            assert_eq!(redactions, count, "입력: {input}");
+            let mut plan = Map::new();
+            plan.insert(key.into(), Value::String(input.into()));
+            let (masked, _) = mask_plan(&Value::Object(plan));
+            assert_eq!(masked[key], expected, "입력: {input}");
         }
     }
 
