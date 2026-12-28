@@ -240,6 +240,22 @@ fn mask_label(s: &str, redactions: &mut usize) -> String {
     out
 }
 
+/// `heading` 앞의 `Select #2` 를 떼어 낸다. MySQL 이 매긴 SELECT 번호이지 리터럴이 아니다.
+///
+/// 그대로 렉서에 넣으면 `#` 부터 주석으로 읽혀 제목 전체가 [`REDACTED`] 가 된다. 번호 뒤가
+/// ` (` 이나 끝이 아니면 아는 형식이 아니므로 떼지 않는다(fail-closed).
+fn split_select_number(s: &str) -> (&str, &str) {
+    const PREFIX: &str = "Select #";
+    let Some(after) = s.strip_prefix(PREFIX) else {
+        return ("", s);
+    };
+    let rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+    if rest.len() == after.len() || !(rest.is_empty() || rest.starts_with(" (")) {
+        return ("", s);
+    }
+    s.split_at(s.len() - rest.len())
+}
+
 /// 토큰의 **원문 바이트가 그 토큰 종류와 일치하는가.**
 ///
 /// # 다섯 번째 유출이 여기서 나왔다
@@ -352,7 +368,12 @@ fn mask_str(key: Option<&str>, s: &str, redactions: &mut usize) -> String {
         return s.to_string();
     }
     if LABEL_KEYS.contains(&k) {
-        return mask_label(s, redactions);
+        let (number, rest) = if key == Some("heading") {
+            split_select_number(s)
+        } else {
+            ("", s)
+        };
+        return format!("{number}{}", mask_label(rest, redactions));
     }
     if EXPR_KEYS.contains(&k) || may_contain_literal(s) {
         let (masked, ok) = mask_expression(s);
@@ -544,6 +565,26 @@ mod tests {
                 .expect("operation");
             assert_eq!(got, *expected, "\n  입력: {input}");
             assert_eq!(redactions, 0, "실서버 라벨이 REDACTED 됐다: {input}");
+        }
+    }
+
+    #[test]
+    fn select_heading_keeps_its_number_and_still_masks_the_rest() {
+        for (input, expected, count) in [
+            (
+                "Select #2 (subquery in condition; dependent)",
+                "Select #2 (subquery in condition; dependent)",
+                0,
+            ),
+            ("Select #3", "Select #3", 0),
+            ("Select #2 (x = 'secret')", "Select #2 (x = ?)", 0),
+            ("Select #2 (a # 'secret')", "Select #2<redacted>", 1),
+            ("Select #2secret", REDACTED, 1),
+            ("Select #'secret'", REDACTED, 1),
+        ] {
+            let (masked, redactions) = mask_plan(&serde_json::json!({ "heading": input }));
+            assert_eq!(masked["heading"], expected, "입력: {input}");
+            assert_eq!(redactions, count, "입력: {input}");
         }
     }
 

@@ -513,7 +513,7 @@ const PlanTabs = memo(function PlanTabs({ json }: { json: string }) {
         {button("graph", "그래프")}
       </div>
       {/* **양쪽을 항상 마운트하지 않는다.** 큰 계획에서 두 배로 그리게 되고, 그래프는
-          SVG 를 노드 수만큼 만든다. 탭을 바꿀 때 다시 파싱하는 비용은 순수 함수라 작다. */}
+          카드를 노드 수만큼 만든다. 탭을 바꿀 때 다시 파싱하는 비용은 순수 함수라 작다. */}
       {tab === "graph" ? <PlanGraph json={json} /> : <PlanTable json={json} />}
     </div>
   );

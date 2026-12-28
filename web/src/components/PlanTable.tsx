@@ -23,7 +23,7 @@
 
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useMemo, useState } from "react";
-import { NODE_COLOR, parsePlan } from "../lib/plan-graph";
+import { NODE_STYLE, parsePlan } from "../lib/plan-graph";
 import { costShare, maxCost, planRows } from "../lib/plan-rows";
 import { CELL_X, COL_GROW, COL_TIGHT, TABLE, TBODY, TH, TH_NUM, TR } from "./ui";
 
@@ -106,8 +106,7 @@ export function PlanTable({ json }: { json: string }) {
                     )}
                     {/* 그래프와 **같은 색**을 쓴다 — 두 탭을 번갈아 봐도 같은 노드로 읽힌다. */}
                     <span
-                      className="h-2 w-2 shrink-0 rounded-full"
-                      style={{ backgroundColor: NODE_COLOR[node.kind] }}
+                      className={`h-2 w-2 shrink-0 rounded-full ${NODE_STYLE[node.kind].dot}`}
                       aria-hidden="true"
                     />
                     {node.label}

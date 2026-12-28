@@ -7,13 +7,19 @@
  * 플랜 모양이 조금만 달라도(테이블 셋 이상, `grouping_operation`, `union`) 화면이
  * 조용히 비었다 — 노드가 안 그려지는지 파싱이 실패했는지 구분할 수 없다.
  *
- * 여기서는 **그래프를 먼저 만들고** 그리기는 SVG 에 맡긴다. 그래서 모양별로
+ * 여기서는 **그래프를 먼저 만들고** 그리기는 컴포넌트에 맡긴다. 그래서 모양별로
  * 테스트할 수 있고, 모르는 구조를 만나면 그 사실을 노드로 남길 수 있다.
  *
  * # 신뢰하지 않는다
  *
  * 입력은 저장된 문자열이다. 오래된 레코드나 다른 MySQL 버전의 형식이 올 수 있으므로
- * 모든 필드를 좁혀서 읽고, 모르는 키는 무시한다.
+ * 모든 필드를 좁혀서 읽는다.
+ *
+ * # 모르는 키도 따라간다
+ *
+ * 아는 키만 읽으면 그 아래 테이블이 **말없이 사라져** 단순한 계획처럼 보인다(윈도 함수가 든
+ * v1 계획이 `Select` 하나로 그려졌다). 그래서 계획 조각을 품은 키는 이름을 몰라도 그 이름
+ * 그대로 노드로 만들고 내려간다. 비용·열 목록처럼 조각이 없는 키만 무시한다.
  */
 
 export type NodeKind = "select" | "operation" | "loop" | "table" | "subquery" | "message";
@@ -43,6 +49,8 @@ export interface PlanNode {
   condition?: string;
   /** 사용한 인덱스. */
   key?: string;
+  /** 실제 테이블을 처음부터 끝까지 읽나. 임시 테이블을 읽는 것은 정상이라 뺀다. */
+  fullScan?: boolean;
 }
 
 export interface PlanGraph {
@@ -67,6 +75,76 @@ function num(v: unknown): number | null {
   }
   return null;
 }
+
+/** 문자열 하나 또는 문자열 배열을 배열로. */
+function strs(v: unknown): string[] {
+  return (Array.isArray(v) ? v : [v]).filter((x): x is string => typeof x === "string");
+}
+
+function records(v: unknown): Record<string, unknown>[] {
+  return (Array.isArray(v) ? v : [v]).filter(isRecord);
+}
+
+const PLAN_MARKS = ["table_name", "query_block", "nested_loop", "message", "operation"];
+
+/** 안쪽 어딘가에 계획 조각이 있나. */
+function holdsPlan(v: unknown): boolean {
+  if (Array.isArray(v)) return v.some(holdsPlan);
+  if (!isRecord(v)) return false;
+  return PLAN_MARKS.some((k) => k in v) || Object.values(v).some(holdsPlan);
+}
+
+/**
+ * v1 에서 자식을 담는 키와 라벨. **순서가 그리는 순서다** — MySQL JSON 의 키 순서에 기대면
+ * 같은 플랜이 실행마다 다르게 그려진다. 여기 없는 키는 이름순으로 뒤에 붙는다.
+ */
+const V1_LABELS: ReadonlyMap<string, string> = new Map([
+  ["ordering_operation", "Ordering"],
+  ["duplicates_removal", "Duplicates removal"],
+  ["windowing", "Window"],
+  ["grouping_operation", "Grouping"],
+  ["buffer_result", "Buffer result"],
+  ["insert_from", "Insert from"],
+  ["nested_loop", "Nested loop"],
+  ["table", "Table"],
+  ["union_result", "Union result"],
+  ["intersect_result", "Intersect result"],
+  ["except_result", "Except result"],
+  ["unary_result", "Unary result"],
+  ["query_specifications", "Select"],
+  ["query_block", "Select"],
+  ["materialized_from_subquery", "Subquery"],
+  ["attached_subqueries", "Subquery"],
+  ["select_list_subqueries", "Subquery (SELECT list)"],
+  ["group_by_subqueries", "Subquery (GROUP BY)"],
+  ["having_subqueries", "Subquery (HAVING)"],
+  ["order_by_subqueries", "Subquery (ORDER BY)"],
+  ["insert_values_subqueries", "Subquery (VALUES)"],
+  ["insert_update_subqueries", "Subquery (ON DUPLICATE KEY)"],
+  ["update_value_subqueries", "Subquery (SET)"],
+  ["optimized_away_subqueries", "Subquery (optimized away)"],
+]);
+
+/** `query_block` 을 하나 이상 담는 키. */
+const isBlockHolder = (key: string) =>
+  key === "query_block" ||
+  key === "query_specifications" ||
+  key === "materialized_from_subquery" ||
+  key.endsWith("_subqueries");
+
+/** 계획 조각이 든 키를 `known` 의 순서로, 나머지는 이름순으로. */
+function planKeys(obj: Record<string, unknown>, known: readonly string[]): string[] {
+  const rank = (k: string) => (known.includes(k) ? known.indexOf(k) : known.length);
+  return Object.keys(obj)
+    .filter((k) => holdsPlan(obj[k]))
+    .sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1));
+}
+
+const V1_KEYS = [...V1_LABELS.keys()];
+const V2_KEYS = ["inputs", "inputs_from_select_list"];
+
+/** 서브쿼리가 몇 번 도는지. 비용이 행 수만큼 곱해지는 경우라 눈에 띄어야 한다. */
+const DEPENDENT = "행마다 다시 실행 (dependent)";
 
 const INT = new Intl.NumberFormat("ko-KR", { maximumFractionDigits: 0 });
 const COST = new Intl.NumberFormat("ko-KR", { maximumFractionDigits: 2 });
@@ -102,12 +180,15 @@ export function parsePlan(json: string): PlanGraph | null {
   };
   const link = (from: string, to: string) => {
     edges.push({ from, to });
-    nodes.find((n) => n.id === from)?.children.push(to);
+    // id 가 곧 순번이다. 큰 계획은 노드가 수만 개라 매번 찾으면 느리다.
+    nodes[Number(from.slice(1))]?.children.push(to);
   };
 
   /** `table` 객체 하나를 노드로. */
   const walkTable = (table: Record<string, unknown>, depth: number): string => {
-    const name = str(table.table_name) ?? "(unnamed)";
+    // 상수로 접힌 파생 테이블은 이름 없이 온다.
+    const entity = str(table.table_name);
+    const name = entity ?? "Derived table";
     const access = str(table.access_type);
     const details: string[] = [];
     const rows = num(table.rows_examined_per_scan);
@@ -122,35 +203,25 @@ export function parsePlan(json: string): PlanGraph | null {
       if (cost !== null) details.push(`Cost: ${COST.format(cost)}`);
     }
     // **조건은 표의 마지막 열이다.** 인덱스 조건이 있으면 그게 더 구체적이다.
-    const condition = str(table.index_condition) ?? str(table.attached_condition);
+    const condition =
+      str(table.index_condition) ?? str(table.attached_condition) ?? str(table.message);
     const id = add(
       "table",
       access === null ? name : `${name} (${access})`,
       details,
       depth,
       {
-        entity: name,
+        ...(entity === null ? {} : { entity }),
         ...(cost === null ? {} : { cost }),
         ...(rows === null ? {} : { rows }),
         ...(condition === null ? {} : { condition }),
         ...(key === null ? {} : { key }),
+        ...(access === "ALL" && !("materialized_from_subquery" in table) ? { fullScan: true } : {}),
       },
     );
 
     // 파생 테이블·서브쿼리는 이 테이블 아래로 이어진다.
-    for (const key2 of ["materialized_from_subquery", "attached_subqueries"]) {
-      const child = table[key2];
-      if (isRecord(child)) {
-        const sub = walkQueryBlockContainer(child, depth + 1, "Subquery");
-        if (sub !== null) link(id, sub);
-      } else if (Array.isArray(child)) {
-        for (const one of child) {
-          if (!isRecord(one)) continue;
-          const sub = walkQueryBlockContainer(one, depth + 1, "Subquery");
-          if (sub !== null) link(id, sub);
-        }
-      }
-    }
+    linkChildren(table, id, depth + 1);
     return id;
   };
 
@@ -159,9 +230,9 @@ export function parsePlan(json: string): PlanGraph | null {
     obj: Record<string, unknown>,
     depth: number,
     label: string,
-  ): string | null => {
+  ): string => {
     const block = isRecord(obj.query_block) ? obj.query_block : obj;
-    return walkBlock(block, depth, label);
+    return walkBlock(block, depth, label, obj.dependent === true ? [DEPENDENT] : []);
   };
 
   /** 연산 노드(`ordering_operation` 등)의 공통 처리. */
@@ -171,58 +242,59 @@ export function parsePlan(json: string): PlanGraph | null {
     label: string,
   ): string => {
     const details: string[] = [];
-    if (op.using_filesort === true) details.push("using filesort");
-    if (op.using_temporary_table === true) details.push("using temporary");
+    const windows = records(op.windows);
+    const functions = windows.flatMap((w) => strs(w.functions));
+    if (functions.length > 0) details.push(functions.join(", "));
+    if ([op, ...windows].some((o) => o.using_filesort === true)) details.push("using filesort");
+    const buffers = windows.flatMap((w) => records(w.frame_buffer));
+    if ([op, ...windows, ...buffers].some((o) => o.using_temporary_table === true)) {
+      details.push("using temporary");
+    }
     // 표의 조건 열에는 이 연산이 왜 비싼지를 적는다 — `using filesort` 는 정렬 버퍼를
     // 넘겼다는 신호이고, 그게 이 행을 보는 이유다.
-    const id = add("operation", label, details, depth, {
+    const kind = label.endsWith(" result") && !label.startsWith("Buffer") ? "subquery" : "operation";
+    const id = add(kind, label, details, depth, {
       ...(details.length === 0 ? {} : { condition: details.join(", ") }),
     });
+    linkMessage(op, id, depth + 1);
     linkChildren(op, id, depth + 1);
     return id;
   };
 
   /**
-   * 블록 안의 자식들을 잇는다. **순서를 고정한다** — MySQL JSON 의 키 순서에
-   * 의존하면 같은 플랜이 실행마다 다르게 그려진다.
+   * `message` 는 "테이블을 쓰지 않는다" 처럼 옵티마이저가 남긴 설명이다. **버리지 않는다** —
+   * 이게 유일한 내용인 플랜이 실제로 있다. 라벨이 이미 그 문장이므로 조건 열에는 넣지 않는다.
    */
-  const linkChildren = (block: Record<string, unknown>, parent: string, depth: number) => {
-    for (const [key, label] of [
-      ["ordering_operation", "Ordering"],
-      ["duplicates_removal", "Duplicates removal"],
-      ["grouping_operation", "Grouping"],
-    ] as const) {
-      const op = block[key];
-      if (isRecord(op)) link(parent, walkOperation(op, depth, label));
-    }
+  const linkMessage = (obj: Record<string, unknown>, parent: string, depth: number) => {
+    const message = str(obj.message);
+    if (message !== null) link(parent, add("message", message, [], depth));
+  };
 
-    if (Array.isArray(block.nested_loop)) {
-      // ⚠ **자식 수를 `rows` 에 넣지 않는다.** 표의 `Rows` 열은 "이 노드가 다룰 행 수"
-      // 이고, 거기에 조인 단계 수(3)를 넣으면 **3행짜리 조인**으로 읽힌다 —
-      // 화면에서 `Nested loop (3) … Rows 3` 이 나오는 것을 보고 잡았다. 단계 수는
-      // 라벨에만 남긴다.
-      const loopId = add("loop", `Nested loop (${block.nested_loop.length})`, [], depth);
-      link(parent, loopId);
-      for (const step of block.nested_loop) {
-        if (isRecord(step) && isRecord(step.table)) {
-          link(loopId, walkTable(step.table, depth + 1));
+  /** 객체 안의 계획 조각을 전부 `parent` 에 잇는다. */
+  const linkChildren = (obj: Record<string, unknown>, parent: string, depth: number) => {
+    for (const key of planKeys(obj, V1_KEYS)) {
+      const value = obj[key];
+      const label = V1_LABELS.get(key) ?? key;
+      if (key === "nested_loop") {
+        // ⚠ **자식 수를 `rows` 에 넣지 않는다.** 표의 `Rows` 열은 "이 노드가 다룰 행 수"
+        // 이고, 거기에 조인 단계 수(3)를 넣으면 **3행짜리 조인**으로 읽힌다 —
+        // 화면에서 `Nested loop (3) … Rows 3` 이 나오는 것을 보고 잡았다. 단계 수는
+        // 라벨에만 남긴다.
+        const steps = records(value);
+        const loopId = add("loop", `${label} (${steps.length})`, [], depth);
+        link(parent, loopId);
+        // 단계가 늘 테이블은 아니다 — 세미조인은 `duplicates_removal` 이 단계로 온다.
+        for (const step of steps) linkChildren(step, loopId, depth + 1);
+      } else if (isBlockHolder(key)) {
+        for (const one of records(value)) {
+          link(parent, walkQueryBlockContainer(one, depth, label));
         }
-      }
-    }
-
-    if (isRecord(block.table)) {
-      link(parent, walkTable(block.table, depth));
-    }
-
-    if (isRecord(block.union_result)) {
-      const unionId = add("subquery", "Union result", [], depth);
-      link(parent, unionId);
-      const specs = block.union_result.query_specifications;
-      if (Array.isArray(specs)) {
-        for (const spec of specs) {
-          if (!isRecord(spec)) continue;
-          const sub = walkQueryBlockContainer(spec, depth + 1, "Select");
-          if (sub !== null) link(unionId, sub);
+      } else {
+        // 집합 연산의 결과(`<union1,2>`)도 `table_name` 이 있지만 테이블 접근이 아니다.
+        const isTable = (one: Record<string, unknown>) =>
+          key === "table" || ("table_name" in one && !V1_LABELS.has(key));
+        for (const one of records(value)) {
+          link(parent, isTable(one) ? walkTable(one, depth) : walkOperation(one, depth, label));
         }
       }
     }
@@ -232,7 +304,8 @@ export function parsePlan(json: string): PlanGraph | null {
     block: Record<string, unknown>,
     depth: number,
     label: string,
-  ): string | null => {
+    notes: string[],
+  ): string => {
     const details: string[] = [];
     const selectId = num(block.select_id);
     if (selectId !== null) details.push(`select_id: ${selectId}`);
@@ -241,18 +314,11 @@ export function parsePlan(json: string): PlanGraph | null {
       cost = num(block.cost_info.query_cost);
       if (cost !== null) details.push(`Cost: ${COST.format(cost)}`);
     }
-    const id = add("select", label, details, depth, {
+    const id = add("select", label, [...details, ...notes], depth, {
       ...(cost === null ? {} : { cost }),
+      ...(notes.length === 0 ? {} : { condition: notes.join(", ") }),
     });
-
-    // `message` 는 "테이블을 쓰지 않는다" 처럼 옵티마이저가 남긴 설명이다.
-    // **버리지 않는다** — 이게 유일한 내용인 플랜이 실제로 있다.
-    const message = str(block.message);
-    if (message !== null) {
-      // 라벨이 이미 그 문장이다. 조건 열에 또 넣으면 표에 같은 문자열이 두 번 나온다
-      // (화면에서 확인했다).
-      link(id, add("message", message, [], depth + 1));
-    }
+    linkMessage(block, id, depth + 1);
     linkChildren(block, id, depth + 1);
     return id;
   };
@@ -309,7 +375,19 @@ export function parsePlan(json: string): PlanGraph | null {
     if (timeMs !== null) {
       details.push(loops > 1 ? `Time: ${COST.format(timeMs)}ms (${loops}회)` : `Time: ${COST.format(timeMs)}ms`);
     }
-    const condition = str(node.lookup_condition) ?? str(node.condition);
+    const notes: string[] = [];
+    const location = str(node.subquery_location);
+    if (location !== null) notes.push(`서브쿼리 (${location})`);
+    if (node.dependent === true) notes.push(DEPENDENT);
+    details.push(...notes);
+    const conditions = [
+      ...notes,
+      ...strs(node.lookup_condition),
+      ...strs(node.condition),
+      ...strs(node.pushed_index_condition),
+      ...strs(node.hash_condition),
+      ...strs(node.extra_condition),
+    ];
 
     // 테이블 접근인지 연산인지로 색을 나눈다. v2 는 테이블 접근에도 `operation` 이
     // 있으므로(`Covering index scan on c using PRIMARY`) **테이블 이름 유무**로 본다.
@@ -321,13 +399,12 @@ export function parsePlan(json: string): PlanGraph | null {
       ...(rows === null ? {} : { rows }),
       ...(timeMs === null ? {} : { timeMs }),
       ...(key === null ? {} : { key }),
-      ...(condition === null ? {} : { condition }),
+      ...(access === "table" && table !== null && !table.startsWith("<") ? { fullScan: true } : {}),
+      ...(conditions.length === 0 ? {} : { condition: conditions.join(" · ") }),
     });
 
-    if (Array.isArray(node.inputs)) {
-      for (const child of node.inputs) {
-        if (isRecord(child)) link(id, walkV2(child, depth + 1));
-      }
+    for (const childKey of planKeys(node, V2_KEYS)) {
+      for (const child of records(node[childKey])) link(id, walkV2(child, depth + 1));
     }
     return id;
   };
@@ -345,19 +422,19 @@ export function parsePlan(json: string): PlanGraph | null {
   }
 
   const start = isRecord(root.query_block) ? root.query_block : root;
-  walkBlock(start, 0, "Select");
+  walkBlock(start, 0, "Select", []);
 
   return { nodes, edges };
 }
 
-/** 노드 색. 참조 대시보드의 색을 그대로 쓴다. */
-export const NODE_COLOR: Record<NodeKind, string> = {
-  select: "#e63946",
-  operation: "#457b9d",
-  loop: "#2a9d8f",
-  table: "#f4a261",
-  subquery: "#8b5cf6",
-  message: "#94a3b8",
+/** 종류별 색(표의 점, 그래프 카드의 아이콘). 다크 모드에서 뒤집히는 계단만 쓴다. */
+export const NODE_STYLE: Record<NodeKind, { dot: string; tile: string }> = {
+  select: { dot: "bg-violet-500", tile: "bg-violet-50 text-violet-700" },
+  operation: { dot: "bg-gray-500", tile: "bg-gray-100 text-gray-700" },
+  loop: { dot: "bg-emerald-500", tile: "bg-emerald-50 text-emerald-700" },
+  table: { dot: "bg-blue-500", tile: "bg-blue-50 text-blue-700" },
+  subquery: { dot: "bg-orange-500", tile: "bg-orange-50 text-orange-700" },
+  message: { dot: "bg-gray-400", tile: "bg-gray-100 text-gray-500" },
 };
 
 export interface PlacedNode extends PlanNode {
@@ -374,11 +451,11 @@ export interface PlanLayout {
   height: number;
 }
 
-const NODE_W = 210;
-const NODE_H = 78;
-const GAP_X = 70;
-const GAP_Y = 16;
-const PAD = 16;
+const NODE_W = 228;
+const NODE_H = 92;
+const GAP_X = 44;
+const GAP_Y = 20;
+const PAD = 24;
 
 /**
  * 깊이 = x, 잎 순서 = y. 부모는 자식들의 가운데로 올린다.

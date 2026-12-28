@@ -884,15 +884,14 @@ describe("다이제스트·통계·플랜·인스턴스 화면", () => {
     expect(await screen.findByRole("columnheader", { name: "Node Type" })).toBeDefined();
     expect(await screen.findAllByText("No tables used")).toHaveLength(1);
     // 아직 계획 그래프는 없다.
-    expect(screen.queryByRole("img", { name: /실행계획 노드/ })).toBeNull();
+    expect(screen.queryByRole("list", { name: /실행계획 노드/ })).toBeNull();
 
     // 그래프 탭으로. **`fireEvent` 로 누른다** — DOM 의 `.click()` 은 상태 갱신이
     // `act()` 밖에서 일어나 다음 단정까지 렌더가 반영되지 않을 수 있다(실제로 그래서
     // 표가 그대로 보였다).
     fireEvent.click(await screen.findByRole("tab", { name: "그래프" }));
-    // SVG 는 `<text>` 와 툴팁 `<title>` 둘에 같은 문자열을 담으므로 둘 다 세어 준다.
-    expect(await screen.findAllByText("No tables used")).toHaveLength(2);
-    expect(screen.getByRole("img", { name: /실행계획 노드/ })).toBeDefined();
+    expect(await screen.findByText("No tables used")).toBeDefined();
+    expect(screen.getByRole("list", { name: /실행계획 노드/ })).toBeDefined();
   });
 
   /**

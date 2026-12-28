@@ -170,11 +170,162 @@ describe("실행계획 파싱", () => {
     expect(parsePlan("{}")?.nodes).toHaveLength(1);
   });
 
-  it("모르는 키는 무시하고 아는 것만 그린다", () => {
+  it("계획 조각이 없는 모르는 키는 무시한다", () => {
     const graph = parsePlan(
       '{"query_block":{"select_id":1,"future_operation":{"x":1},"table":{"table_name":"t"}}}',
     )!;
     expect(graph.nodes).toHaveLength(2);
+  });
+});
+
+/** 노드를 들여쓴 라벨로 편다 — 무엇이 어디에 붙었는지 한 번에 비교한다. */
+const outline = (plan: unknown): string[] => {
+  const graph = parsePlan(JSON.stringify(plan))!;
+  return planRows(graph, new Set()).map((r) => "  ".repeat(r.indent) + r.node.label);
+};
+const table = (name: string) => ({ table: { table_name: name, access_type: "ALL" } });
+const block = (id: number, body: object) => ({ query_block: { select_id: id, ...body } });
+
+/** 빠져도 화면은 단순한 계획처럼 보인다. 그래서 모양마다 **전체 윤곽**을 고정한다. */
+describe("빠뜨리지 않는다", () => {
+  it("v1 윈도 함수 아래의 테이블과 함수 이름을 그린다", () => {
+    const plan = block(1, {
+      windowing: {
+        windows: [
+          { name: "w", functions: ["row_number"], using_filesort: true, filesort_key: ["`a`"] },
+          { name: "w2", functions: ["lag"], frame_buffer: { using_temporary_table: true } },
+        ],
+        grouping_operation: { using_filesort: false, ...table("t1") },
+      },
+    });
+    expect(outline(plan)).toEqual(["Select", "  Window", "    Grouping", "      t1 (ALL)"]);
+    const window = parsePlan(JSON.stringify(plan))!.nodes[1]!;
+    expect(window.details).toEqual(["row_number, lag", "using filesort", "using temporary"]);
+  });
+
+  it("조인 단계로 온 세미조인 중복 제거를 그린다", () => {
+    const plan = block(1, {
+      nested_loop: [
+        table("a"),
+        { duplicates_removal: { using_temporary_table: true, nested_loop: [table("b"), table("c")] } },
+        { duplicates_removal: table("d") },
+      ],
+    });
+    expect(outline(plan)).toEqual([
+      "Select",
+      "  Nested loop (3)",
+      "    a (ALL)",
+      "    Duplicates removal",
+      "      Nested loop (2)",
+      "        b (ALL)",
+      "        c (ALL)",
+      "    Duplicates removal",
+      "      d (ALL)",
+    ]);
+  });
+
+  it("절마다 다른 서브쿼리를 어느 절인지와 함께 그린다", () => {
+    const sub = (id: number, name: string) => [{ dependent: id === 2, ...block(id, table(name)) }];
+    const plan = block(1, {
+      optimized_away_subqueries: [block(6, { message: "Impossible WHERE" })],
+      order_by_subqueries: sub(5, "o"),
+      having_subqueries: sub(4, "h"),
+      group_by_subqueries: sub(3, "g"),
+      select_list_subqueries: sub(2, "s"),
+      ...table("t"),
+    });
+    expect(outline(plan)).toEqual([
+      "Select",
+      "  t (ALL)",
+      "  Subquery (SELECT list)",
+      "    s (ALL)",
+      "  Subquery (GROUP BY)",
+      "    g (ALL)",
+      "  Subquery (HAVING)",
+      "    h (ALL)",
+      "  Subquery (ORDER BY)",
+      "    o (ALL)",
+      "  Subquery (optimized away)",
+      "    Impossible WHERE",
+    ]);
+    const nodes = parsePlan(JSON.stringify(plan))!.nodes;
+    const notes = nodes.filter((n) => n.condition?.includes("dependent")).map((n) => n.label);
+    expect(notes).toEqual(["Subquery (SELECT list)"]);
+  });
+
+  it.each([
+    ["union_result", "Union result"],
+    ["intersect_result", "Intersect result"],
+    ["except_result", "Except result"],
+    ["unary_result", "Unary result"],
+  ])("집합 연산 %s 의 양쪽을 그린다", (key, label) => {
+    const plan = block(1, {
+      [key]: {
+        table_name: "<result1,2>",
+        using_temporary_table: true,
+        query_specifications: [block(1, table("l")), block(2, table("r"))],
+      },
+    });
+    expect(outline(plan)).toEqual([
+      "Select",
+      `  ${label}`,
+      "    Select",
+      "      l (ALL)",
+      "    Select",
+      "      r (ALL)",
+    ]);
+  });
+
+  it("이름 없는 파생 테이블도 그 안까지 그린다", () => {
+    const plan = block(1, { table: { materialized_from_subquery: block(2, table("t")) } });
+    expect(outline(plan)).toEqual(["Select", "  Derived table", "    Subquery", "      t (ALL)"]);
+    expect(parsePlan(JSON.stringify(plan))!.nodes[1]!.entity).toBeUndefined();
+  });
+
+  it("실제 테이블을 다 읽을 때만 풀스캔으로 표시한다", () => {
+    const scans = (plan: unknown) =>
+      parsePlan(JSON.stringify(plan))!.nodes.filter((n) => n.fullScan).map((n) => n.entity);
+    const derived = {
+      table_name: "d",
+      access_type: "ALL",
+      materialized_from_subquery: block(2, table("t")),
+    };
+    const ref = { table: { table_name: "r", access_type: "ref" } };
+    expect(scans(block(1, { nested_loop: [{ table: derived }, ref] }))).toEqual(["t"]);
+    const inputs = ["<temporary>", "a"].map((name) => ({
+      operation: `Table scan on ${name}`,
+      table_name: name,
+      access_type: "table",
+    }));
+    expect(scans({ operation: "Union", inputs })).toEqual(["a"]);
+  });
+
+  it("모르는 키도 그 이름으로 그리고 따라 내려간다", () => {
+    const plan = block(1, {
+      future_operation: { ...table("t"), future_source: { table_name: "u" } },
+    });
+    expect(outline(plan)).toEqual(["Select", "  future_operation", "    t (ALL)", "    u"]);
+    expect(outline({ operation: "New", future_inputs: [{ operation: "Scan" }] })).toEqual([
+      "New",
+      "  Scan",
+    ]);
+  });
+
+  it("v2 의 SELECT 목록 서브쿼리와 해시 조인 조건을 그린다", () => {
+    const plan = {
+      operation: "Inner hash join",
+      access_type: "join",
+      hash_condition: ["(a.id = b.id)"],
+      extra_condition: ["(a.x > b.x)"],
+      inputs: [{ operation: "Table scan on a", table_name: "a" }],
+      inputs_from_select_list: [
+        { operation: "Aggregate", subquery: true, subquery_location: "projection", dependent: true },
+      ],
+    };
+    expect(outline(plan)).toEqual(["Inner hash join", "  Table scan on a", "  Aggregate"]);
+    const nodes = parsePlan(JSON.stringify(plan))!.nodes;
+    expect(nodes[0]!.condition).toBe("(a.id = b.id) · (a.x > b.x)");
+    expect(nodes[2]!.condition).toBe("서브쿼리 (projection) · 행마다 다시 실행 (dependent)");
   });
 });
 

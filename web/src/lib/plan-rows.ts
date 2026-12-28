@@ -93,6 +93,6 @@ export function costShare(maxCost: number, node: PlanNode): number | null {
 }
 
 /** 행 전체를 훑으므로 표에서 **한 번만** 구한다 — 큰 계획은 노드가 수만 개다. */
-export function maxCost(rows: readonly PlanRow[]): number {
+export function maxCost(rows: readonly Pick<PlanRow, "node">[]): number {
   return rows.reduce((m, r) => Math.max(m, r.node.cost ?? 0), 0);
 }
