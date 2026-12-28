@@ -93,7 +93,7 @@ test-store:
 # 커밋 전에 돌리는 것 전부
 check: fmt-check lint test docs-check tf-check
 
-# infra 는 비공개 저장소 aws-mysql-monitor-dev-infra 를 가리키는 링크다(git 미추적). 없는 클론에서는 Terraform 단계를 건너뛴다.
+# infra 는 비공개 인프라 저장소의 폴더를 가리키는 링크다(git 미추적). 없는 클론에서는 Terraform 단계를 건너뛴다.
 fmt:
     cargo fmt --all
     [ ! -d infra ] || terraform fmt -recursive infra/
