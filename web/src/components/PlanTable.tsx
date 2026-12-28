@@ -24,7 +24,7 @@
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useMemo, useState } from "react";
 import { NODE_COLOR, parsePlan } from "../lib/plan-graph";
-import { costShare, planRows } from "../lib/plan-rows";
+import { costShare, maxCost, planRows } from "../lib/plan-rows";
 import { CELL_X, COL_GROW, COL_TIGHT, TABLE, TBODY, TH, TH_NUM, TR } from "./ui";
 
 const INT = new Intl.NumberFormat("ko-KR", { maximumFractionDigits: 0 });
@@ -41,6 +41,7 @@ export function PlanTable({ json }: { json: string }) {
     () => (graph === null ? [] : planRows(graph, collapsed)),
     [graph, collapsed],
   );
+  const max = useMemo(() => maxCost(rows), [rows]);
 
   if (graph === null) {
     return (
@@ -77,7 +78,7 @@ export function PlanTable({ json }: { json: string }) {
         </thead>
         <tbody className={TBODY}>
           {rows.map(({ node, indent, hasChildren, collapsed: isCollapsed }) => {
-            const share = costShare(rows, node);
+            const share = costShare(max, node);
             return (
               <tr key={node.id} className={TR}>
                 <td className={`${CELL_X} ${COL_TIGHT} py-1.5 text-sm text-gray-800`}>

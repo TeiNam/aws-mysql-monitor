@@ -206,3 +206,28 @@ export function connReason(
   const pct = ((connected as number) / (maxConnections as number)) * 100;
   return `${connected} / max_connections ${maxConnections} = ${round(pct, 1)}% — 경고 ${CONN_WARN}% / 위험 ${CONN_CRIT}%`;
 }
+
+/** 주기의 이 배수보다 벌어지면 기록이 끊긴 것으로 본다. 한두 개 늦거나 빠진 것은 넘긴다. */
+const GAP_FACTOR = 2.5;
+
+/**
+ * 앞 표본과의 사이가 **끊긴** 표본의 위치.
+ *
+ * 조회 구간 안에서 주기를 바꿨으면(60초 → 1초) 앞부분은 원래 성기다. 그걸 전부 끊긴 것으로
+ * 보지 않도록 양옆 간격 중 짧은 쪽과도 비교한다.
+ */
+export function gapIndexes(times: readonly number[], intervalSecs: number | null): Set<number> {
+  const step = (i: number) => (times[i] ?? Number.NaN) - (times[i - 1] ?? Number.NaN);
+  const gaps = new Set<number>();
+  for (let i = 1; i < times.length; i += 1) {
+    const around = [step(i - 1), step(i + 1)].filter((d) => !Number.isNaN(d));
+    const usual = Math.max((intervalSecs ?? 1) * 1000, around.length === 0 ? 0 : Math.min(...around));
+    if (step(i) > usual * GAP_FACTOR) gaps.add(i);
+  }
+  return gaps;
+}
+
+/** 끊긴 자리마다 `filler` 를 하나 끼운다. 계열에 `null` 을 끼우면 선이 거기서 끊긴다. */
+export function fillGaps<T>(items: readonly T[], gaps: ReadonlySet<number>, filler: (i: number) => T): T[] {
+  return items.flatMap((item, i) => (gaps.has(i) ? [filler(i), item] : [item]));
+}

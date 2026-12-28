@@ -564,7 +564,8 @@ fn unbraced(text: &str) -> String {
 #[test]
 fn deploy_files_match_the_install_guide() {
     let policies = [
-        ("trust-ecs-tasks", "deploy/iam/trust-ecs-tasks.json"),
+        ("trust-task", "deploy/iam/trust-task.json"),
+        ("trust-execution", "deploy/iam/trust-execution.json"),
         ("exec-inline", "deploy/iam/execution.json"),
         ("storage", "deploy/iam/task-storage.json"),
         ("plans", "deploy/iam/task-plans.json"),

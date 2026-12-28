@@ -126,6 +126,11 @@ const ACQUIRE_RESERVED_FOR_KEYLESS: usize = ACQUIRE_LIMIT / 2;
 /// tick 에 다시 후보가 된다 — 한 번 밀린 것이 곧바로 고아가 되지는 않는다.
 const HEARTBEAT_LIMIT: usize = 200;
 
+/// S3 업로드가 연속으로 이만큼 실패하면 [`OFFLOAD_PAUSE_MS`] 동안 시도하지 않는다. 업로드는
+/// tick 안에서 기다리므로, 멎은 S3 를 계속 부르면 탐지가 매번 밀린다.
+const OFFLOAD_FAILURES_BEFORE_PAUSE: u32 = 2;
+const OFFLOAD_PAUSE_MS: i64 = 60_000;
+
 /// 수집 파라미터. 설정에서 온다.
 #[derive(Debug, Clone)]
 pub struct CollectParams {
@@ -172,6 +177,16 @@ impl Default for CollectParams {
     }
 }
 
+fn with_plan_error(query: SlowQuery, reason: String) -> SlowQuery {
+    SlowQuery {
+        plan: PlanBundle {
+            error: Some(reason),
+            ..query.plan
+        },
+        ..query
+    }
+}
+
 /// 인스턴스 하나의 수집기.
 pub struct InstanceCollector<D, S, C> {
     instance: Instance,
@@ -179,6 +194,8 @@ pub struct InstanceCollector<D, S, C> {
     store: Arc<S>,
     /// 레코드에 담기에 너무 큰 플랜을 두는 곳. 없으면 그 플랜은 버린다(`too_large`).
     plan_blobs: Option<Arc<dyn PlanBlobStore>>,
+    offload_failures: u32,
+    offload_paused_until_ms: dbmon_core::time::EpochMs,
     clock: C,
     tracker: InFlightTracker,
     offset: ClockOffset,
@@ -218,6 +235,8 @@ where
             db,
             store,
             plan_blobs: None,
+            offload_failures: 0,
+            offload_paused_until_ms: 0,
             clock,
             tracker: InFlightTracker::default(),
             offset: ClockOffset::default(),
@@ -239,13 +258,28 @@ where
     ///
     /// **S3 가 먼저다** — 레코드가 없는 객체를 가리키는 것보다, 가리키는 레코드가 없는
     /// 객체가 남는 편이 낫다(수명주기 규칙이 지운다). 실패하면 레코드는 플랜 없이 저장된다.
-    async fn offload_plan(&self, query: SlowQuery, plan: OversizedPlan) -> (SlowQuery, bool) {
+    ///
+    /// `false` 면 다음 tick 에 플랜을 다시 얻어 볼 값어치가 있다. 쉬는 중에는 `true` 다 —
+    /// 저장하지 못할 플랜을 얻으려고 대상 DB 에 `EXPLAIN` 을 또 보내지 않는다.
+    async fn offload_plan(
+        &mut self,
+        query: SlowQuery,
+        plan: OversizedPlan,
+        stats: &mut TickStats,
+    ) -> (SlowQuery, bool) {
         let Some(blobs) = &self.plan_blobs else {
             return (query, true);
         };
-        let key = plan_blob_key(&query.record_id);
+        let now_ms = self.clock.now_ms();
+        if now_ms < self.offload_paused_until_ms {
+            stats.plan_offload_failed += 1;
+            return (with_plan_error(query, "s3_offload_paused".into()), true);
+        }
+        let key = plan_blob_key(&query.record_id, &plan.json);
         match blobs.put(&key, &plan.json).await {
             Ok(()) => {
+                stats.plans_offloaded += 1;
+                self.offload_failures = 0;
                 let stored = PlanBundle {
                     s3_key: Some(key),
                     ..plan.bundle
@@ -264,17 +298,19 @@ where
                     error = %crate::telemetry::Scrubbed(&e),
                     "큰 플랜을 S3 에 저장하지 못했다 — 레코드만 저장한다"
                 );
-                let failed = PlanBundle {
-                    error: Some(format!("s3_offload_failed:{}", e.code())),
-                    ..query.plan.clone()
-                };
-                (
-                    SlowQuery {
-                        plan: failed,
-                        ..query
-                    },
-                    false,
-                )
+                stats.plan_offload_failed += 1;
+                self.offload_failures += 1;
+                if self.offload_failures >= OFFLOAD_FAILURES_BEFORE_PAUSE {
+                    self.offload_failures = 0;
+                    self.offload_paused_until_ms = now_ms + OFFLOAD_PAUSE_MS;
+                    tracing::warn!(
+                        instance = %self.instance.id,
+                        pause_ms = OFFLOAD_PAUSE_MS,
+                        "S3 저장이 연속으로 실패해 큰 플랜의 업로드를 잠시 멈춘다"
+                    );
+                }
+                let reason = format!("s3_offload_failed:{}", e.code());
+                (with_plan_error(query, reason), false)
             }
         }
     }
@@ -817,11 +853,9 @@ where
             stats.masking_degraded += usize::from(out.masking_degraded);
             stats.plan_redactions += out.plan_redactions;
             let (query, plan_kept) = match out.oversized_plan {
-                Some(big) => self.offload_plan(out.query, big).await,
+                Some(big) => self.offload_plan(out.query, big, stats).await,
                 None => (out.query, true),
             };
-            stats.plans_offloaded += usize::from(query.plan.s3_key.is_some());
-            stats.plan_offload_failed += usize::from(!plan_kept);
             // **키를 받는 형태로 저장한다.** 하트비트는 계산한 키가 아니라 이 자리에만
             // 신호를 올린다 — 추정으로 만든 키는 관측자가 바뀌면 어긋난다.
             match self.store.upsert_merged_keyed(&query).await {

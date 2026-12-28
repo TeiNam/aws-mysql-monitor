@@ -174,8 +174,17 @@ export function MySQLMonitorPage() {
   useEffect(() => {
     if (safePage < lastPage - 1) return;
     if (!list.hasNextPage || list.isFetchingNextPage) return;
+    // 실패한 창을 여기서 다시 부르면 끝없이 반복된다. 새로고침이 성공하면 풀린다.
+    if (list.isFetchNextPageError) return;
     void list.fetchNextPage();
-  }, [safePage, lastPage, list.hasNextPage, list.isFetchingNextPage, list.fetchNextPage]);
+  }, [
+    safePage,
+    lastPage,
+    list.hasNextPage,
+    list.isFetchingNextPage,
+    list.isFetchNextPageError,
+    list.fetchNextPage,
+  ]);
 
   // **만료된 커서에서 회복한다.**
   //

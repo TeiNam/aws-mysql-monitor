@@ -58,6 +58,7 @@ impl Clock for FakeClock {
 pub struct FakePlanBlobStore {
     blobs: Mutex<BTreeMap<String, String>>,
     fail_puts: AtomicBool,
+    deny_gets: AtomicBool,
 }
 
 impl FakePlanBlobStore {
@@ -67,6 +68,10 @@ impl FakePlanBlobStore {
 
     pub fn fail_puts(&self, on: bool) {
         self.fail_puts.store(on, Ordering::SeqCst);
+    }
+
+    pub fn deny_gets(&self, on: bool) {
+        self.deny_gets.store(on, Ordering::SeqCst);
     }
 
     pub fn keys(&self) -> Vec<String> {
@@ -91,6 +96,12 @@ impl crate::ports::PlanBlobStore for FakePlanBlobStore {
     }
 
     async fn get(&self, key: &str) -> Result<Option<String>> {
+        if self.deny_gets.load(Ordering::SeqCst) {
+            return Err(DomainError::AccessDenied {
+                service: "fake-plan-blobs",
+                reason: "injected".into(),
+            });
+        }
         Ok(self.blobs.lock().unwrap().get(key).cloned())
     }
 }

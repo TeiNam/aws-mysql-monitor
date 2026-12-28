@@ -213,7 +213,7 @@ aws s3api put-bucket-lifecycle-configuration --bucket "$PLAN_BUCKET" --lifecycle
 cat > /tmp/plan-bucket.json <<JSON
 { "Version": "2012-10-17", "Statement": [
   { "Sid": "DenyObjectAccessOutsideVpce", "Effect": "Deny", "Principal": "*",
-    "Action": ["s3:GetObject","s3:PutObject","s3:DeleteObject"],
+    "Action": ["s3:GetObject*","s3:PutObject*","s3:DeleteObject*"],
     "Resource": "arn:aws:s3:::$PLAN_BUCKET/*",
     "Condition": { "StringNotEquals": { "aws:SourceVpce": "$VPCE_ID" }}},
   { "Sid": "DenyInsecureTransport", "Effect": "Deny", "Principal": "*", "Action": "s3:*",
@@ -233,7 +233,9 @@ echo '{}' | aws s3 cp - "s3://$PLAN_BUCKET/ttl35/_outside.json"
 
 In `us-east-1`, drop `--create-bucket-configuration`. The 40 days must stay above the 35-day item
 TTL, or a record points at a deleted object. The policy denies object access only, so bucket settings
-stay manageable from outside the VPC; reading a plan object from the console does not work.
+stay manageable from outside the VPC, and anyone with `s3:ListBucket` can still see object names (they
+contain instance names) — denying that would stop Terraform outside the VPC from reading the bucket.
+The trailing `*` in the actions also covers requests with a `versionId` (`s3:GetObjectVersion`). Reading a plan object from the console does not work.
 
 
 ## 3. IAM — task role
@@ -491,10 +493,20 @@ Keep it separate from the task role — the app must never be able to pull or pu
 
 ### 3.10 Creating the roles and policies with the CLI
 
-Both roles share the same trust policy.
+The task role trusts ECS in this account only (`aws:SourceArn` cannot name a single cluster, so it is a
+wildcard). AWS documents this condition for the task role only, so the execution role goes without it.
 
 ```bash
-cat > /tmp/trust-ecs-tasks.json <<'JSON'
+cat > /tmp/trust-task.json <<JSON
+{ "Version": "2012-10-17",
+  "Statement": [{ "Effect": "Allow",
+    "Principal": { "Service": "ecs-tasks.amazonaws.com" },
+    "Action": "sts:AssumeRole",
+    "Condition": {
+      "StringEquals": { "aws:SourceAccount": "$ACCOUNT" },
+      "ArnLike": { "aws:SourceArn": "arn:aws:ecs:$AWS_REGION:$ACCOUNT:*" }}}] }
+JSON
+cat > /tmp/trust-execution.json <<'JSON'
 { "Version": "2012-10-17",
   "Statement": [{ "Effect": "Allow",
     "Principal": { "Service": "ecs-tasks.amazonaws.com" },
@@ -502,9 +514,9 @@ cat > /tmp/trust-ecs-tasks.json <<'JSON'
 JSON
 
 aws iam create-role --role-name "dbmon-$ENV-ecs-task" \
-  --assume-role-policy-document file:///tmp/trust-ecs-tasks.json
+  --assume-role-policy-document file:///tmp/trust-task.json
 aws iam create-role --role-name "dbmon-$ENV-ecs-execution" \
-  --assume-role-policy-document file:///tmp/trust-ecs-tasks.json
+  --assume-role-policy-document file:///tmp/trust-execution.json
 ```
 
 **Execution role** — the managed policy plus inline KMS/secrets. The managed policy alone cannot
@@ -781,6 +793,10 @@ aws ec2 describe-security-groups --group-ids "$SG" \
         "valueFrom": "arn:aws:secretsmanager:ap-northeast-2:123456789012:secret:dbmon/api-token" }
     ],
     "stopTimeout": 60,
+    "healthCheck": {
+      "command": ["CMD", "/usr/local/bin/dbmon", "healthcheck"],
+      "interval": 15, "timeout": 3, "startPeriod": 10, "retries": 3
+    },
     "logConfiguration": {
       "logDriver": "awslogs",
       "options": { "awslogs-group": "/ecs/dbmon", "awslogs-region": "ap-northeast-2",
@@ -1178,11 +1194,11 @@ and the rest follows your own standards.
 |---|---|---|
 | DynamoDB | keys of both tables, two GSIs with `INCLUDE` projection | `deploy/dynamodb/*.json` |
 | DynamoDB TTL | attribute `ttl`. **Not in the JSON** — `create-table` input does not accept TTL | §2 |
-| Task role | storage, plan bucket, discovery, privilege-escalation deny | `deploy/iam/task-*.json` |
-| Execution role | managed `AmazonECSTaskExecutionRolePolicy` + KMS and secret | `deploy/iam/execution.json` |
+| Task role | storage, plan bucket, discovery, privilege-escalation deny, trusts only ECS in this account | `deploy/iam/task-*.json`, `trust-task.json` |
+| Execution role | managed `AmazonECSTaskExecutionRolePolicy` + KMS and secret | `deploy/iam/execution.json`, `trust-execution.json` |
 | Plan bucket (optional) | prefix `ttl35/`, 40-day expiry (longer than the 35-day item TTL), VPC endpoint only | `deploy/s3/plan-bucket-policy.json`, §2 |
 | Container | arm64, port 8080, UID 10001 | §1 |
-| Container health check | `["CMD", "/usr/local/bin/dbmon", "healthcheck"]`. ECS ignores the image's `HEALTHCHECK`, so put it in the task definition | §4 |
+| Container health check | `["CMD", "/usr/local/bin/dbmon", "healthcheck"]`. ECS ignores the image's `HEALTHCHECK`, so put it in the task definition | §4, §5 |
 | Target group health check | `/readyz` | §4 |
 | ALB idle timeout | 300 seconds or more | §4 |
 | `stopTimeout` | above `http.shutdown_grace_secs` (45), at most 120 (the Fargate limit) | §5 |
@@ -1202,8 +1218,9 @@ and the rest follows your own standards.
 ### The files in `deploy/`
 
 Fill in the `${NAME}` placeholders. Terraform's `templatefile` and `envsubst` read them as they are. In
-CDK, substitute the strings and pass the result to `PolicyDocument.fromJson`; in CloudFormation, wrap
-the content in `Fn::Sub`.
+CDK, substitute the strings and pass the result to `PolicyDocument.fromJson`. CloudFormation parameter
+names cannot contain `_`, so rename them (`${KEY_ARN}` → `${KeyArn}`, `${AWS_REGION}` → `${AWS::Region}`)
+and wrap each such string in `Fn::Sub`.
 
 | Variable | Value |
 |---|---|
@@ -1219,13 +1236,27 @@ channel secrets (§3.8). The partition is written as `arn:aws`.
 
 ### Terraform example
 
-For AWS provider 6.x. Names and `var.*` are yours, and `aws_dynamodb_table.config` has the same shape
+Needs AWS provider **6.37 or later**: older versions lack `key_schema` on GSIs (before 6.29) or delete
+every GSI when you remove one. Names and `var.*` are yours, and `aws_dynamodb_table.config` has the same shape
 without GSIs. Without a plan bucket, drop `task-plans` and `PLAN_BUCKET`.
 
 ```hcl
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = ">= 6.37"
+    }
+  }
+}
+
 locals {
   deploy = "${path.module}/deploy"
   table  = jsondecode(file("${local.deploy}/dynamodb/data-table.json"))
+  trust_vars = {
+    AWS_REGION = var.region
+    ACCOUNT    = var.account_id
+  }
   policy_vars = {
     AWS_REGION  = var.region
     ACCOUNT     = var.account_id
@@ -1284,7 +1315,7 @@ resource "aws_dynamodb_table" "data" {
 
 resource "aws_iam_role" "task" {
   name               = "acme-dbmon-task"
-  assume_role_policy = file("${local.deploy}/iam/trust-ecs-tasks.json")
+  assume_role_policy = templatefile("${local.deploy}/iam/trust-task.json", local.trust_vars)
 }
 
 resource "aws_iam_role_policy" "task" {

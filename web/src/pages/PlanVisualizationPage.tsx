@@ -9,7 +9,7 @@ import {
   Share2,
   Sparkles,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useInstances } from "../hooks/useInstances";
 import { PageHeader } from "../components/PageHeader";
@@ -425,6 +425,9 @@ function PlanDetail({
                   ? "계획 수집이 실패했다: "
                   : "S3 에 저장된 계획을 읽지 못했다: "}
                 <span className="font-mono">{plan.data.error}</span>
+                {plan.data.error === "s3_denied_or_missing"
+                  ? " — 권한이나 VPC 엔드포인트 문제이거나, 객체가 만료·삭제됐다. S3 는 둘을 구분해 주지 않는다."
+                  : null}
               </p>
             )}
             {plan.data.normalized_json === null ? (
@@ -453,14 +456,7 @@ function PlanDetail({
             )}
 
             {plan.data.normalized_json === null ? null : (
-              <details className="mt-4">
-                <summary className="cursor-pointer text-sm text-gray-700">
-                  계획 JSON 원문 ({plan.data.format_version ?? "형식 미기록"})
-                </summary>
-                <pre className="mt-2 max-h-96 overflow-auto rounded-md bg-gray-50 p-3 font-mono text-xs whitespace-pre-wrap text-gray-800">
-                  {prettyJson(plan.data.normalized_json)}
-                </pre>
-              </details>
+              <RawPlan json={plan.data.normalized_json} format={plan.data.format_version} />
             )}
           </>
         )}
@@ -494,7 +490,7 @@ function PlanDetail({
  *
  * 원본 JSON 은 탭 아래에 그대로 남긴다 — 두 뷰가 못 읽는 형식이 오면 그게 유일한 근거다.
  */
-function PlanTabs({ json }: { json: string }) {
+const PlanTabs = memo(function PlanTabs({ json }: { json: string }) {
   // **표가 기본이다.** "무엇이 제일 비싼가" 를 먼저 보고, 모양이 궁금할 때 그래프로 간다.
   const [tab, setTab] = useState<"plan" | "graph">("plan");
 
@@ -521,7 +517,24 @@ function PlanTabs({ json }: { json: string }) {
       {tab === "graph" ? <PlanGraph json={json} /> : <PlanTable json={json} />}
     </div>
   );
-}
+});
+
+/** 원문. 8MB 까지 오므로 **펼쳤을 때만** 들여쓴다. */
+const RawPlan = memo(function RawPlan({ json, format }: { json: string; format: string | null }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className="mt-4" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary className="cursor-pointer text-sm text-gray-700">
+        계획 JSON 원문 ({format ?? "형식 미기록"})
+      </summary>
+      {open ? (
+        <pre className="mt-2 max-h-96 overflow-auto rounded-md bg-gray-50 p-3 font-mono text-xs whitespace-pre-wrap text-gray-800">
+          {prettyJson(json)}
+        </pre>
+      ) : null}
+    </details>
+  );
+});
 
 /** 저장된 JSON 은 한 줄이다. 들여쓰기에 실패하면 원문을 그대로 보여준다. */
 function prettyJson(raw: string): string {

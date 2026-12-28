@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { layoutPlan, parsePlan } from "./plan-graph";
-import { costShare, planRows } from "./plan-rows";
+import { costShare, maxCost, planRows } from "./plan-rows";
 
 /** MySQL 8.4.11 의 `EXPLAIN ANALYZE FORMAT=JSON` 실제 출력(값 그대로, 일부만). */
 const V2_ANALYZE = {
@@ -288,13 +288,13 @@ describe("표(Simple) 행", () => {
       },
     });
     const rows = planRows(parsePlan(json)!, new Set());
-    expect(costShare(rows, rows[0]!.node)).toBe(100);
-    expect(costShare(rows, rows[1]!.node)).toBe(25);
+    expect(costShare(maxCost(rows), rows[0]!.node)).toBe(100);
+    expect(costShare(maxCost(rows), rows[1]!.node)).toBe(25);
   });
 
   it("비용이 없으면 비중은 `null` — 0% 로 채우지 않는다", () => {
     const rows = planRows(parsePlan('{"query_block":{"message":"No tables used"}}')!, new Set());
-    expect(costShare(rows, rows[0]!.node)).toBeNull();
+    expect(costShare(maxCost(rows), rows[0]!.node)).toBeNull();
     // 메시지는 **라벨**로 남는다. 조건 열에 또 넣으면 표에 같은 문자열이 두 번 나온다.
     expect(rows[1]!.node.label).toBe("No tables used");
     expect(rows[1]!.node.condition).toBeUndefined();

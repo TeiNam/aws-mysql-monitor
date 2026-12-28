@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { connSeverity, formatBytes, formatConn, formatMetric, metricSeverity } from "./metrics";
+import {
+  connSeverity,
+  fillGaps,
+  formatBytes,
+  formatConn,
+  formatMetric,
+  gapIndexes,
+  metricSeverity,
+} from "./metrics";
 
 /**
  * 색 판정만 테스트한다. **거짓 경보가 이 기능의 유일한 실패 모드다** — 건강한
@@ -112,5 +120,23 @@ describe("표시", () => {
     expect(formatMetric(2.5, "seconds")).toBe("2.5s");
     expect(formatMetric(3.784, "count_per_second")).toBe("3.78/s");
     expect(formatMetric(null, "percent")).toBe("—");
+  });
+});
+
+describe("기록이 끊긴 구간", () => {
+  const S = 1_000;
+
+  it("주기보다 크게 벌어진 자리만 끊는다", () => {
+    // 1초 주기에서 하나 빠진 것(2초)은 넘기고, 60초 공백은 끊는다.
+    const times = [0, 1 * S, 3 * S, 4 * S, 64 * S, 65 * S];
+    const gaps = gapIndexes(times, 1);
+    expect([...gaps]).toEqual([4]);
+    expect(fillGaps([1, 2, 3, 4, 5, 6], gaps, () => null)).toEqual([1, 2, 3, 4, null, 5, 6]);
+  });
+
+  it("주기를 60초에서 1초로 바꾸면 바뀐 자리만 끊는다", () => {
+    const times = [0, 60 * S, 120 * S, 121 * S, 122 * S, 123 * S];
+    expect([...gapIndexes(times, 1)]).toEqual([2]);
+    expect(gapIndexes([0, 60 * S], 60).size).toBe(0);
   });
 });

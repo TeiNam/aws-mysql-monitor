@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use dbmon_core::error::DomainError;
 use dbmon_core::instance::Instance;
 use dbmon_core::ports::InstanceRegistry as _;
 use dbmon_core::settings::DiscoverySettings;
@@ -49,15 +50,19 @@ pub struct OsMetricsResponse {
     pub interval_secs: Option<i32>,
     pub from_ms: EpochMs,
     pub to_ms: EpochMs,
-    /// 상한에 걸려 **오래된 쪽**을 다 읽지 못했다.
+    /// 상한이나 오류로 **오래된 쪽**을 다 읽지 못했다.
     pub truncated: bool,
     #[serde(flatten)]
     pub view: OsView,
 }
 
+/// `(캐시 창, 인스턴스, DbiResourceId, 분)`. 이름이 같아도 리소스가 바뀌면(교체, 블루/그린)
+/// 다른 호스트다.
+type CacheKey = (i64, String, String, i64);
+
 pub struct OsMetricsService {
     fetcher: OsMetricsFetcher,
-    cache: Mutex<BTreeMap<(i64, String, i64), Arc<OsMetricsResponse>>>,
+    cache: Mutex<BTreeMap<CacheKey, Arc<OsMetricsResponse>>>,
     reads: tokio::sync::Semaphore,
 }
 
@@ -103,7 +108,12 @@ impl OsMetricsService {
         }
 
         let window = now_ms / CACHE_WINDOW_MS;
-        let key = (window, instance.id.as_str().to_string(), minutes);
+        let key = (
+            window,
+            instance.id.as_str().to_string(),
+            instance.dbi_resource_id.clone(),
+            minutes,
+        );
         if let Some(hit) = self.cached(&key) {
             return hit;
         }
@@ -124,13 +134,22 @@ impl OsMetricsService {
                 now_ms,
             )
             .await;
+        // 최대 12MB 의 JSON 이라 런타임 워커에서 풀면 같은 스레드의 수집 tick 이 밀린다.
+        let read = match read {
+            Ok(Some(found)) => {
+                let identifier = instance.id.identifier().to_string();
+                tokio::task::spawn_blocking(move || {
+                    (found.truncated, build_view(found.events, &identifier))
+                })
+                .await
+                .map(Some)
+                .map_err(|e| DomainError::Internal(format!("OS 지표 해석이 중단됐다: {e}")))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
         let response = match read {
-            Ok(Some(found)) => respond(
-                OsMetricsStatus::Ok,
-                None,
-                found.truncated,
-                build_view(found.events, instance.id.identifier()),
-            ),
+            Ok(Some((truncated, view))) => respond(OsMetricsStatus::Ok, None, truncated, view),
             Ok(None) => respond(
                 OsMetricsStatus::StreamMissing,
                 None,
@@ -153,13 +172,13 @@ impl OsMetricsService {
             }
         };
         if let Ok(mut cache) = self.cache.lock() {
-            cache.retain(|(w, _, _), _| *w == window);
+            cache.retain(|(w, ..), _| *w == window);
             cache.insert(key, Arc::clone(&response));
         }
         response
     }
 
-    fn cached(&self, key: &(i64, String, i64)) -> Option<Arc<OsMetricsResponse>> {
+    fn cached(&self, key: &CacheKey) -> Option<Arc<OsMetricsResponse>> {
         self.cache.lock().ok()?.get(key).cloned()
     }
 }

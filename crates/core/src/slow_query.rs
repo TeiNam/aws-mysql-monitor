@@ -6,6 +6,7 @@ use crate::instance::Engine;
 use crate::time::EpochMs;
 use dbmon_normalize::StatementType;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// 리터럴 저장·노출 정책 ([08 §6.1](../../../.claude/docs/08-security-auth.md)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -239,13 +240,20 @@ impl PlanBundle {
 /// 바꾸면 그 규칙과 어긋나 객체가 영구히 남는다.
 pub const PLAN_BLOB_PREFIX: &str = "ttl35/";
 
-/// 레코드 하나의 플랜 키. **결정적이다** — 재시도가 같은 객체를 덮어쓰므로 고아가 늘지 않는다.
+/// 플랜 본문의 키. **본문이 다르면 키도 다르다** — 같은 초에 시작한 중첩 문장은 `record_id` 가
+/// 같아서, 그것만 쓰면 한 문장의 레코드가 다른 문장의 플랜을 가리키게 된다. 본문이 같으면 키도
+/// 같으므로 재시도는 같은 객체를 덮어쓴다.
 ///
 /// `record_id` 의 `:` 는 S3 키에서 특수 처리가 필요한 문자라 `_` 로 바꾼다. 인스턴스 id 의
 /// `/` 는 그대로 둔다(계정/리전/이름 접두가 생겨 콘솔에서 찾기 쉽다).
-pub fn plan_blob_key(record_id: &crate::ids::RecordId) -> String {
+pub fn plan_blob_key(record_id: &crate::ids::RecordId, json: &str) -> String {
+    let hash: String = Sha256::digest(json.as_bytes())
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect();
     format!(
-        "{PLAN_BLOB_PREFIX}{}.json",
+        "{PLAN_BLOB_PREFIX}{}_{hash}.json",
         record_id.as_str().replace(':', "_")
     )
 }
@@ -473,19 +481,20 @@ pub fn duration_rank(s: DurationSource) -> u8 {
 #[cfg(test)]
 mod tests {
 
-    /// 플랜 키는 수명주기 접두 아래에 있고, `:` 가 없고, 같은 레코드면 같다.
+    /// 플랜 키는 수명주기 접두 아래에 있고, `:` 가 없고, 본문이 다르면 갈린다.
     #[test]
-    fn plan_blob_key_is_deterministic_and_under_the_lifecycle_prefix() {
+    fn plan_blob_key_separates_bodies_under_the_lifecycle_prefix() {
         let inst = crate::ids::InstanceId::new("123456789012", "ap-northeast-2", "orders-prd-01")
             .expect("id");
         let id = crate::ids::RecordId::new(&inst, 42, 1_755_500_400_123);
-        let key = super::plan_blob_key(&id);
+        let key = super::plan_blob_key(&id, "{}");
         assert_eq!(
             key,
-            "ttl35/123456789012/ap-northeast-2/orders-prd-01_42_1755500400.json"
+            "ttl35/123456789012/ap-northeast-2/orders-prd-01_42_1755500400_44136fa355b3678a.json"
         );
         assert!(key.starts_with(super::PLAN_BLOB_PREFIX));
-        assert_eq!(key, super::plan_blob_key(&id));
+        assert_eq!(key, super::plan_blob_key(&id, "{}"));
+        assert_ne!(key, super::plan_blob_key(&id, "[]"));
     }
 
     /// **겹침이 판정이다 — 창만 보면 연속한 두 실행이 합쳐진다.**

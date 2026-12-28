@@ -30,6 +30,7 @@ let authMode = "local-token";
 let emptyButTruncated = false;
 /** 서버가 커서로 두 창을 나눠 주는 상황. 첫 창이 상한이고 두 번째가 끝이다. */
 let pagedWindows = false;
+let nextWindowFails = false;
 /** 사람이 이 인스턴스의 수집을 멈춘 상황. */
 let pausedThisInstance = false;
 /** 설정을 읽지 못한 상황(손상된 문서·저장소 장애). */
@@ -254,6 +255,9 @@ function fakeBackend(input: RequestInfo | URL): Promise<Response> {
     if (pagedWindows) {
       // 커서가 붙어 왔으면 **두 번째 창**이다. 여기서 끝난다.
       const resumed = url.includes("cursor=");
+      if (resumed && nextWindowFails) {
+        return Promise.resolve(new Response('{"error":"store_unavailable"}', { status: 502 }));
+      }
       const rows = resumed ? [pagedRecord(987654)] : [pagedRecord(111111), pagedRecord(222222)];
       return Promise.resolve(
         json({
@@ -477,6 +481,7 @@ beforeEach(() => {
   authMode = "local-token";
   emptyButTruncated = false;
   pagedWindows = false;
+  nextWindowFails = false;
   pausedThisInstance = false;
   settingsLoadError = null;
   locksError = null;
@@ -606,6 +611,16 @@ describe("MySQL Monitor", () => {
     await waitFor(() => {
       expect(screen.queryByText(/조회 상한에 걸렸다/)).toBeNull();
     });
+  });
+
+  it("다음 창을 못 읽으면 같은 요청을 되풀이하지 않는다", async () => {
+    pagedWindows = true;
+    nextWindowFails = true;
+    await renderApp("/mysql");
+    const attempts = () => requested.filter((u) => u.includes("cursor=")).length;
+    await waitFor(() => expect(attempts()).toBe(1));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(attempts()).toBe(1);
   });
 });
 

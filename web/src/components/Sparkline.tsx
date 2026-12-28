@@ -3,6 +3,8 @@ import { EMPTY } from "../lib/format";
 interface SparklineProps {
   /** `null` 은 "그 시점에 비율을 못 냈다" 다. **0 으로 그리지 않는다.** */
   values: readonly (number | null)[];
+  /** 표본 시각. 주면 가로 위치가 시각을 따른다 — 없으면 등간격이다. */
+  times?: readonly number[] | undefined;
   /** 스크린 리더용. 차트는 그림이라 이 문장이 유일한 설명이다. */
   label: string;
   width?: number;
@@ -18,7 +20,7 @@ interface SparklineProps {
  * **없는 구간은 잇지 않는다.** `null` 을 건너뛰고 이으면 관측되지 않은 구간에
  * 선을 그리게 되고, 그건 없는 데이터를 그린 것이다.
  */
-export function Sparkline({ values, label, width = 96, height = 24 }: SparklineProps) {
+export function Sparkline({ values, times, label, width = 96, height = 24 }: SparklineProps) {
   let min = Number.POSITIVE_INFINITY;
   let max = Number.NEGATIVE_INFINITY;
   for (const v of values) {
@@ -32,6 +34,13 @@ export function Sparkline({ values, label, width = 96, height = 24 }: SparklineP
   const span = flat ? 1 : max - min;
   const stepX = values.length > 1 ? width / (values.length - 1) : width;
 
+  const start = times?.[0] ?? 0;
+  const duration = (times?.at(-1) ?? 0) - start;
+  const xOf = (i: number) => {
+    const at = times?.[i];
+    return at === undefined || duration <= 0 ? i * stepX : ((at - start) / duration) * width;
+  };
+
   const segments: string[] = [];
   let current: string[] = [];
   values.forEach((v, i) => {
@@ -40,7 +49,7 @@ export function Sparkline({ values, label, width = 96, height = 24 }: SparklineP
       current = [];
       return;
     }
-    const x = i * stepX;
+    const x = xOf(i);
     const y = flat ? height / 2 : height - ((v - min) / span) * height;
     current.push(`${x.toFixed(1)},${y.toFixed(1)}`);
   });

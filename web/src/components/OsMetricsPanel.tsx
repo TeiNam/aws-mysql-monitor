@@ -6,10 +6,10 @@
  */
 
 import { useQuery } from "@tanstack/react-query";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useMemo, useState } from "react";
 import { fetchInstanceOsMetrics, queryKeys } from "../lib/api";
 import { EMPTY, fmtClock, fmtInt } from "../lib/format";
-import { formatMetric } from "../lib/metrics";
+import { fillGaps, formatMetric, gapIndexes } from "../lib/metrics";
 import type { OsFileSystem, OsMetricsResponse, OsProcess, OsSeries, OsSnapshot } from "../lib/types";
 import { EmptyRow, ErrorNotice, Note, Pending } from "./Notices";
 import { Sparkline } from "./Sparkline";
@@ -61,6 +61,14 @@ export function OsMetricsPanel({ instanceId }: { instanceId: string }) {
 }
 
 function OsMetrics({ data }: { data: OsMetricsResponse }) {
+  const gaps = useMemo(
+    () => gapIndexes(data.timestamps_ms, data.interval_secs),
+    [data.timestamps_ms, data.interval_secs],
+  );
+  const times = useMemo(
+    () => fillGaps(data.timestamps_ms, gaps, (i) => data.timestamps_ms[i] ?? 0),
+    [data.timestamps_ms, gaps],
+  );
   if (data.status === "disabled") {
     return (
       <Note>
@@ -96,7 +104,7 @@ function OsMetrics({ data }: { data: OsMetricsResponse }) {
           <h3 className="mb-2 text-sm font-medium text-gray-900">{group}</h3>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5">
             {series.map((s) => (
-              <SeriesTile key={s.name} series={s} />
+              <SeriesTile key={s.name} series={s} times={times} gaps={gaps} />
             ))}
           </div>
         </section>
@@ -127,7 +135,7 @@ function ReadNote({ data }: { data: OsMetricsResponse }) {
       )}
       {data.truncated && first !== undefined ? (
         <strong className="ml-2 text-amber-700">
-          ⚠ 조회 상한에 걸려 {fmtClock(first, "KST")} 이후만 읽었다. 범위를 좁힌다.
+          ⚠ 끝까지 읽지 못해 {fmtClock(first, "KST")} 이후만 보여 준다. 범위를 좁힌다.
         </strong>
       ) : null}
       {data.foreign_events > 0 ? (
@@ -145,7 +153,15 @@ function ReadNote({ data }: { data: OsMetricsResponse }) {
   );
 }
 
-function SeriesTile({ series }: { series: OsSeries }) {
+function SeriesTile({
+  series,
+  times,
+  gaps,
+}: {
+  series: OsSeries;
+  times: readonly number[];
+  gaps: ReadonlySet<number>;
+}) {
   const known = series.values.filter((v) => v !== null);
   // 평균에 묻히는 순간 부하를 보려고 켜는 기능이라 최댓값을 함께 적는다.
   const max = known.length === 0 ? null : known.reduce((a, b) => Math.max(a, b));
@@ -163,7 +179,13 @@ function SeriesTile({ series }: { series: OsSeries }) {
         </span>
       </div>
       <div className="mt-1">
-        <Sparkline values={series.values} label={`${series.label} 추이`} width={180} height={32} />
+        <Sparkline
+          values={fillGaps(series.values, gaps, () => null)}
+          times={times}
+          label={`${series.label} 추이`}
+          width={180}
+          height={32}
+        />
       </div>
     </div>
   );

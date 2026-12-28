@@ -90,11 +90,17 @@ impl OsMetricsFetcher {
                 }
                 Err(e) => {
                     let code = e.code().unwrap_or_default().to_string();
-                    return Err(classify_aws_error(
+                    let error = classify_aws_error(
                         &code,
                         "cloudwatchlogs",
                         crate::telemetry::scrub(&format!("{e:?}")),
-                    ));
+                    );
+                    if out.events.is_empty() {
+                        return Err(error);
+                    }
+                    // 최신 쪽은 이미 읽었다. 버리지 않고 잘렸다고 표시해 돌려준다.
+                    tracing::warn!(error = %crate::telemetry::Scrubbed(&error), "OS 지표를 끝까지 읽지 못했다");
+                    break;
                 }
             };
             out.events.extend(
@@ -134,5 +140,54 @@ impl OsMetricsFetcher {
         let client = Client::from_conf(config);
         clients.insert(key, client.clone());
         client
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse as _;
+
+    /// 뒤쪽 페이지가 실패해도 **먼저 읽은 최신 기록은 남는다.** 첫 페이지가 실패하면 오류다.
+    #[tokio::test]
+    async fn a_failed_later_page_keeps_what_was_read() {
+        let app = axum::Router::new().fallback(|body: String| async move {
+            let first_page = !body.contains("nextToken");
+            if first_page && body.contains("db-ok") {
+                let page = r#"{"events":[{"timestamp":5,"message":"m"}],"nextBackwardToken":"b"}"#;
+                return page.into_response();
+            }
+            let error = r#"{"__type":"InvalidParameterException"}"#;
+            (StatusCode::BAD_REQUEST, error).into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let fetcher = OsMetricsFetcher::new("123456789012");
+        let config = aws_sdk_cloudwatchlogs::Config::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .region(aws_config::Region::new("ap-northeast-2"))
+            .credentials_provider(aws_sdk_cloudwatchlogs::config::Credentials::new(
+                "test", "test", None, None, "test",
+            ))
+            .endpoint_url(url)
+            .build();
+        fetcher.clients.lock().await.insert(
+            (
+                "123456789012".into(),
+                "ap-northeast-2".into(),
+                String::new(),
+            ),
+            Client::from_conf(config),
+        );
+
+        let read =
+            |id: &'static str| fetcher.read("123456789012", "ap-northeast-2", None, id, 0, 10);
+        let partial = read("db-ok").await.expect("일부").expect("스트림");
+        assert_eq!(partial.events, [(5, "m".to_string())]);
+        assert!(partial.truncated);
+        assert!(read("db-broken").await.is_err());
     }
 }

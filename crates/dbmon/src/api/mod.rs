@@ -1420,7 +1420,14 @@ async fn plan_view(
                     error = %crate::telemetry::Scrubbed(&e),
                     "오프로드된 플랜을 읽지 못했다"
                 );
-                Err(format!("s3_read_failed:{}", e.code()))
+                // `s3:ListBucket` 이 없는 롤에는 S3 가 **없는 객체도 403** 으로 답한다. 거부라고만
+                // 적으면 만료된 객체를 두고 IAM 을 뒤지게 된다.
+                Err(match e {
+                    dbmon_core::error::DomainError::AccessDenied { .. } => {
+                        "s3_denied_or_missing".to_string()
+                    }
+                    e => format!("s3_read_failed:{}", e.code()),
+                })
             }
         },
     };
@@ -2077,7 +2084,7 @@ mod tests {
         use dbmon_core::ports::PlanBlobStore;
 
         let mut record = crate::store::tests::sample();
-        let key = dbmon_core::slow_query::plan_blob_key(&record.record_id);
+        let key = dbmon_core::slow_query::plan_blob_key(&record.record_id, "{}");
         record.plan = dbmon_core::slow_query::PlanBundle {
             s3_key: Some(key.clone()),
             ..Default::default()
@@ -2091,6 +2098,11 @@ mod tests {
         let found = plan_view(Some(&blobs), &record).await;
         assert_eq!(found.normalized_json.as_deref(), Some("{}"));
         assert_eq!(found.error, None);
+
+        blobs.deny_gets(true);
+        let denied = plan_view(Some(&blobs), &record).await;
+        assert_eq!(denied.error.as_deref(), Some("s3_denied_or_missing"));
+        blobs.deny_gets(false);
 
         let unset = plan_view(None, &record).await;
         assert_eq!(unset.error.as_deref(), Some("s3_not_configured"));

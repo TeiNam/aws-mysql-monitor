@@ -79,7 +79,7 @@ export function planRows(graph: PlanGraph, collapsed: ReadonlySet<string>): Plan
 }
 
 /**
- * 비용 비중(%). 가장 큰 비용을 100% 로 본다.
+ * 비용 비중(%). 가장 큰 비용(`maxCost`)을 100% 로 본다.
  *
  * 레퍼런스(DataGrip)는 루트 비용을 100% 로 잡는데, MySQL v1 은 `query_block.query_cost`
  * 가 루트에 있고 테이블의 `prefix_cost` 는 그 이하다 — 그래서 최댓값을 기준으로 삼으면
@@ -87,9 +87,12 @@ export function planRows(graph: PlanGraph, collapsed: ReadonlySet<string>): Plan
  *
  * 비용이 하나도 없으면(`EXPLAIN` 이 비용을 안 준 경우) `null` — 0% 로 채우지 않는다.
  */
-export function costShare(rows: readonly PlanRow[], node: PlanNode): number | null {
-  if (node.cost === undefined) return null;
-  const max = rows.reduce((m, r) => Math.max(m, r.node.cost ?? 0), 0);
-  if (max <= 0) return null;
-  return (node.cost / max) * 100;
+export function costShare(maxCost: number, node: PlanNode): number | null {
+  if (node.cost === undefined || maxCost <= 0) return null;
+  return (node.cost / maxCost) * 100;
+}
+
+/** 행 전체를 훑으므로 표에서 **한 번만** 구한다 — 큰 계획은 노드가 수만 개다. */
+export function maxCost(rows: readonly PlanRow[]): number {
+  return rows.reduce((m, r) => Math.max(m, r.node.cost ?? 0), 0);
 }

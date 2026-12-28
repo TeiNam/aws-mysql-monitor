@@ -58,7 +58,8 @@ describe("자정을 넘는 목록", () => {
     const yesterday = Date.UTC(2026, 7, 19, 14, 50, 0); // 전날 23:50 KST
 
     expect(fmtListTime(today, "KST", now)).toBe("09:30:00");
-    expect(fmtListTime(yesterday, "KST", now)).toContain("19.");
+    // 구분자는 ICU 버전마다 다르다(`08. 19.`, `08/19`).
+    expect(fmtListTime(yesterday, "KST", now)).toMatch(/08\D+19\D+23:50/);
     expect(fmtListTime(null, "KST", now)).toBe(EMPTY);
   });
 

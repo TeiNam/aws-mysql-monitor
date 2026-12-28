@@ -1325,6 +1325,33 @@ pub(crate) mod tests {
         );
     }
 
+    /// 두 테이블의 키는 `PK`·`SK` 문자열이다. 키가 틀린 테이블에서는 앱이 조용히 0건을 읽는다.
+    #[test]
+    fn the_published_tables_use_the_keys_the_code_reads() {
+        let data = include_str!("../../../../deploy/dynamodb/data-table.json");
+        let config = include_str!("../../../../deploy/dynamodb/config-table.json");
+        let index_keys = ["GSI1PK", "GSI1SK", "GSI2PK", "GSI2SK"];
+        for (text, extra) in [(data, &index_keys[..]), (config, &[])] {
+            let table: serde_json::Value = serde_json::from_str(text).expect("JSON");
+            assert_eq!(
+                table["KeySchema"],
+                serde_json::json!([
+                    {"AttributeName": "PK", "KeyType": "HASH"},
+                    {"AttributeName": "SK", "KeyType": "RANGE"}
+                ])
+            );
+            let expected: Vec<serde_json::Value> = ["PK", "SK"]
+                .iter()
+                .chain(extra)
+                .map(|name| serde_json::json!({"AttributeName": name, "AttributeType": "S"}))
+                .collect();
+            assert_eq!(
+                table["AttributeDefinitions"],
+                serde_json::Value::from(expected)
+            );
+        }
+    }
+
     /// **공개하는 테이블 정의(`deploy/dynamodb/`)가 코드와 같아야 한다.** 설치하는 쪽의 IaC 와
     /// `just local-init` 이 이 파일을 쓴다. Terraform 과 달리 공개 파일이므로 CI 에서도 돈다.
     #[test]

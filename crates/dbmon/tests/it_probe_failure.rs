@@ -15,7 +15,7 @@ use dbmon_core::fakes::{FakeClock, FakePlanBlobStore, FakeSlowQueryStore, FakeTa
 use dbmon_core::ids::InstanceId;
 use dbmon_core::instance::{Engine, EngineVersion, Instance, InstanceState};
 use dbmon_core::ports::{ExplainOutcome, LockWaitRow, PlanBlobStore};
-use dbmon_core::slow_query::{LiteralPolicy, PlanBundle, SlowQueryState, plan_blob_key};
+use dbmon_core::slow_query::{LiteralPolicy, PlanBundle, SlowQueryState};
 
 const ACCOUNT: &str = "123456789012";
 
@@ -526,18 +526,27 @@ fn big_plan() -> String {
     )
 }
 
-/// 큰 플랜이 나오는 느린 쿼리 하나를 한 tick 수집하고, 저장된 레코드의 플랜을 돌려준다.
-async fn collect_big_plan(blobs: Option<Arc<FakePlanBlobStore>>) -> (PlanBundle, String) {
-    let db = FakeTargetDb::new().with_threads(&[(1, 3)]);
+fn big_plan_db(threads: &[u64]) -> FakeTargetDb {
+    let rows: Vec<(u64, i64)> = threads.iter().map(|id| (*id, 3)).collect();
+    let db = FakeTargetDb::new().with_threads(&rows);
     *db.explain.lock().unwrap() = Some(ExplainOutcome::Plan(big_plan()));
-    *db.full.lock().unwrap() = vec![dbmon_core::ports::target_db::FullSqlRow {
-        id: 1,
-        db: Some("shop".into()),
-        user: Some("app".into()),
-        host: None,
-        time_secs: 3,
-        info: Some("SELECT * FROM t1 WHERE b = 'topsecret'".into()),
-    }];
+    *db.full.lock().unwrap() = threads
+        .iter()
+        .map(|id| dbmon_core::ports::target_db::FullSqlRow {
+            id: *id,
+            db: Some("shop".into()),
+            user: Some("app".into()),
+            host: None,
+            time_secs: 3,
+            info: Some("SELECT * FROM t1 WHERE b = 'topsecret'".into()),
+        })
+        .collect();
+    db
+}
+
+/// 큰 플랜이 나오는 느린 쿼리 하나를 한 tick 수집하고, 저장된 레코드의 플랜을 돌려준다.
+async fn collect_big_plan(blobs: Option<Arc<FakePlanBlobStore>>) -> PlanBundle {
+    let db = big_plan_db(&[1]);
     let store = Arc::new(FakeSlowQueryStore::default());
     let mut c = InstanceCollector::new(
         instance("orders-prd-01"),
@@ -550,15 +559,15 @@ async fn collect_big_plan(blobs: Option<Arc<FakePlanBlobStore>>) -> (PlanBundle,
     c.detect_tick().await.expect("tick");
     let saved = store.all();
     assert_eq!(saved.len(), 1, "플랜이 커도 레코드는 저장된다");
-    (saved[0].plan.clone(), plan_blob_key(&saved[0].record_id))
+    saved[0].plan.clone()
 }
 
 #[tokio::test]
 async fn an_oversized_plan_goes_to_the_blob_store_masked() {
     let blobs = Arc::new(FakePlanBlobStore::new());
-    let (plan, key) = collect_big_plan(Some(blobs.clone())).await;
+    let plan = collect_big_plan(Some(blobs.clone())).await;
 
-    assert_eq!(plan.s3_key.as_deref(), Some(key.as_str()));
+    let key = plan.s3_key.clone().expect("S3 키");
     assert!(plan.normalized_json.is_none(), "본문이 레코드에도 남았다");
     assert_eq!(plan.error, None);
     assert!(plan.fingerprint.is_some());
@@ -573,17 +582,58 @@ async fn an_oversized_plan_goes_to_the_blob_store_masked() {
 async fn a_failed_offload_keeps_the_record_without_a_dangling_key() {
     let blobs = Arc::new(FakePlanBlobStore::new());
     blobs.fail_puts(true);
-    let (plan, _) = collect_big_plan(Some(blobs.clone())).await;
+    let plan = collect_big_plan(Some(blobs.clone())).await;
 
     assert_eq!(plan.s3_key, None);
     assert_eq!(plan.error.as_deref(), Some("s3_offload_failed:unavailable"));
     assert!(blobs.keys().is_empty());
 }
 
+/// S3 가 멎으면 두 번 만에 업로드를 멈추고, 쉬는 시간이 지나면 다시 시도한다.
+#[tokio::test]
+async fn repeated_offload_failures_pause_uploads_then_resume() {
+    let blobs = Arc::new(FakePlanBlobStore::new());
+    blobs.fail_puts(true);
+    let store = Arc::new(FakeSlowQueryStore::default());
+    let clock = FakeClock::new(1_755_500_400_000);
+    let mut c = InstanceCollector::new(
+        instance("orders-prd-01"),
+        big_plan_db(&[1, 2, 3]),
+        store.clone(),
+        clock.clone(),
+        params(),
+    )
+    .with_plan_blobs(Some(blobs.clone() as Arc<dyn PlanBlobStore>));
+
+    let stats = c.detect_tick().await.expect("tick");
+    assert_eq!(stats.plan_offload_failed, 3);
+    let paused = |store: &FakeSlowQueryStore| {
+        store
+            .all()
+            .iter()
+            .filter(|q| q.plan.error.as_deref() == Some("s3_offload_paused"))
+            .count()
+    };
+    assert_eq!(paused(&store), 1, "세 번째는 S3 를 부르지 않아야 한다");
+
+    blobs.fail_puts(false);
+    c.detect_tick().await.expect("tick");
+    assert!(blobs.keys().is_empty(), "쉬는 중에 업로드했다");
+
+    clock.advance(60_000);
+    *c.db_mut() = big_plan_db(&[4]);
+    c.detect_tick().await.expect("tick");
+    assert_eq!(
+        blobs.keys().len(),
+        1,
+        "쉬는 시간이 지났는데 재개하지 않았다"
+    );
+}
+
 /// 버킷이 없는 배포는 예전처럼 동작한다.
 #[tokio::test]
 async fn without_a_bucket_an_oversized_plan_is_dropped_with_a_reason() {
-    let (plan, _) = collect_big_plan(None).await;
+    let plan = collect_big_plan(None).await;
     assert_eq!(plan.s3_key, None);
     assert!(plan.error.expect("사유").starts_with("too_large:"));
 }

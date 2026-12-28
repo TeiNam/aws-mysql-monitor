@@ -209,7 +209,7 @@ aws s3api put-bucket-lifecycle-configuration --bucket "$PLAN_BUCKET" --lifecycle
 cat > /tmp/plan-bucket.json <<JSON
 { "Version": "2012-10-17", "Statement": [
   { "Sid": "DenyObjectAccessOutsideVpce", "Effect": "Deny", "Principal": "*",
-    "Action": ["s3:GetObject","s3:PutObject","s3:DeleteObject"],
+    "Action": ["s3:GetObject*","s3:PutObject*","s3:DeleteObject*"],
     "Resource": "arn:aws:s3:::$PLAN_BUCKET/*",
     "Condition": { "StringNotEquals": { "aws:SourceVpce": "$VPCE_ID" }}},
   { "Sid": "DenyInsecureTransport", "Effect": "Deny", "Principal": "*", "Action": "s3:*",
@@ -229,7 +229,9 @@ echo '{}' | aws s3 cp - "s3://$PLAN_BUCKET/ttl35/_outside.json"
 
 `us-east-1` 에서는 `--create-bucket-configuration` 을 뺀다. 40일은 항목 TTL 35일보다 길어야 한다 —
 짧으면 레코드가 지워진 객체를 가리킨다. 정책은 객체 접근만 막으므로 버킷 설정은 VPC 밖에서도
-관리할 수 있다. 콘솔에서 계획 객체를 여는 것은 되지 않는다.
+관리할 수 있고, `s3:ListBucket` 이 있으면 객체 이름(인스턴스 이름이 들어 있다)도 보인다. 이걸
+막으면 VPC 밖에서 도는 Terraform 이 버킷을 읽지 못한다. 동작 이름 끝의 `*` 는 `versionId` 를 붙인
+요청(`s3:GetObjectVersion`)까지 막는다. 콘솔에서 계획 객체를 여는 것은 되지 않는다.
 
 
 ## 3. IAM — 태스크 롤
@@ -484,10 +486,20 @@ ECS **실행** 롤은 이미지를 끌고 컨테이너 로그를 쓴다:
 
 ### 3.10 CLI 로 역할·정책 만들기
 
-신뢰 정책은 두 역할이 같다.
+태스크 역할은 이 계정의 ECS 만 맡을 수 있게 좁힌다(`aws:SourceArn` 은 클러스터 하나를 지정하지
+못해 와일드카드다). AWS 문서가 이 조건을 태스크 역할에만 적으므로 실행 역할에는 넣지 않는다.
 
 ```bash
-cat > /tmp/trust-ecs-tasks.json <<'JSON'
+cat > /tmp/trust-task.json <<JSON
+{ "Version": "2012-10-17",
+  "Statement": [{ "Effect": "Allow",
+    "Principal": { "Service": "ecs-tasks.amazonaws.com" },
+    "Action": "sts:AssumeRole",
+    "Condition": {
+      "StringEquals": { "aws:SourceAccount": "$ACCOUNT" },
+      "ArnLike": { "aws:SourceArn": "arn:aws:ecs:$AWS_REGION:$ACCOUNT:*" }}}] }
+JSON
+cat > /tmp/trust-execution.json <<'JSON'
 { "Version": "2012-10-17",
   "Statement": [{ "Effect": "Allow",
     "Principal": { "Service": "ecs-tasks.amazonaws.com" },
@@ -495,9 +507,9 @@ cat > /tmp/trust-ecs-tasks.json <<'JSON'
 JSON
 
 aws iam create-role --role-name "dbmon-$ENV-ecs-task" \
-  --assume-role-policy-document file:///tmp/trust-ecs-tasks.json
+  --assume-role-policy-document file:///tmp/trust-task.json
 aws iam create-role --role-name "dbmon-$ENV-ecs-execution" \
-  --assume-role-policy-document file:///tmp/trust-ecs-tasks.json
+  --assume-role-policy-document file:///tmp/trust-execution.json
 ```
 
 **실행 역할** — 관리형 정책 + KMS·시크릿 인라인. 관리형 정책만으로는 CMK 로 암호화한 ECR 과
@@ -771,6 +783,10 @@ aws ec2 describe-security-groups --group-ids "$SG" \
         "valueFrom": "arn:aws:secretsmanager:ap-northeast-2:123456789012:secret:dbmon/api-token" }
     ],
     "stopTimeout": 60,
+    "healthCheck": {
+      "command": ["CMD", "/usr/local/bin/dbmon", "healthcheck"],
+      "interval": 15, "timeout": 3, "startPeriod": 10, "retries": 3
+    },
     "logConfiguration": {
       "logDriver": "awslogs",
       "options": { "awslogs-group": "/ecs/dbmon", "awslogs-region": "ap-northeast-2",
@@ -1163,11 +1179,11 @@ Terraform 모듈은 제공하지 않는다. VPC·KMS·ALB·이름 규칙이 회�
 |---|---|---|
 | DynamoDB | 테이블 두 개의 키, GSI 두 개와 `INCLUDE` 사영 | `deploy/dynamodb/*.json` |
 | DynamoDB TTL | 속성 `ttl`. **JSON 에 없다** — `create-table` 입력이 TTL 을 받지 않는다 | §2 |
-| 태스크 롤 | 저장소·계획 버킷·탐색·권한 상승 차단 | `deploy/iam/task-*.json` |
-| 실행 롤 | 관리형 `AmazonECSTaskExecutionRolePolicy` + KMS·시크릿 | `deploy/iam/execution.json` |
+| 태스크 롤 | 저장소·계획 버킷·탐색·권한 상승 차단, 이 계정의 ECS 만 신뢰 | `deploy/iam/task-*.json`, `trust-task.json` |
+| 실행 롤 | 관리형 `AmazonECSTaskExecutionRolePolicy` + KMS·시크릿 | `deploy/iam/execution.json`, `trust-execution.json` |
 | 계획 버킷 (선택) | 접두어 `ttl35/`, 만료 40일(항목 TTL 35일보다 길게), VPC 엔드포인트 전용 | `deploy/s3/plan-bucket-policy.json`, §2 |
 | 컨테이너 | arm64, 포트 8080, UID 10001 | §1 |
-| 컨테이너 헬스체크 | `["CMD", "/usr/local/bin/dbmon", "healthcheck"]`. ECS 는 이미지의 `HEALTHCHECK` 를 무시하므로 태스크 정의에 적는다 | §4 |
+| 컨테이너 헬스체크 | `["CMD", "/usr/local/bin/dbmon", "healthcheck"]`. ECS 는 이미지의 `HEALTHCHECK` 를 무시하므로 태스크 정의에 적는다 | §4, §5 |
 | 타깃 그룹 헬스체크 | `/readyz` | §4 |
 | ALB 유휴 타임아웃 | 300초 이상 | §4 |
 | `stopTimeout` | `http.shutdown_grace_secs`(45)보다 크게, Fargate 상한 120 이하 | §5 |
@@ -1187,7 +1203,8 @@ Terraform 모듈은 제공하지 않는다. VPC·KMS·ALB·이름 규칙이 회�
 ### `deploy/` 의 파일
 
 `${NAME}` 자리를 채워서 쓴다. Terraform `templatefile` 과 `envsubst` 가 그대로 읽는다. CDK 는 문자열을
-치환한 뒤 `PolicyDocument.fromJson` 에 넣고, CloudFormation 은 내용을 `Fn::Sub` 로 감싼다.
+치환한 뒤 `PolicyDocument.fromJson` 에 넣는다. CloudFormation 파라미터 이름에는 `_` 를 쓸 수 없으므로
+이름을 바꾸고(`${KEY_ARN}` → `${KeyArn}`, `${AWS_REGION}` → `${AWS::Region}`) 그 문자열마다 `Fn::Sub` 를 씌운다.
 
 | 변수 | 값 |
 |---|---|
@@ -1202,13 +1219,27 @@ Terraform 모듈은 제공하지 않는다. VPC·KMS·ALB·이름 규칙이 회�
 
 ### Terraform 예
 
-AWS provider 6.x 기준. 이름과 `var.*` 는 회사 값이고, `aws_dynamodb_table.config` 는 GSI 없이 같은
+AWS provider **6.37 이상**이 필요하다 — 그 아래는 GSI 의 `key_schema` 가 없거나(6.29 미만), GSI 하나를
+지울 때 전부 지우는 버그가 있다. 이름과 `var.*` 는 회사 값이고, `aws_dynamodb_table.config` 는 GSI 없이 같은
 모양이다. 계획 버킷을 쓰지 않으면 `task-plans` 와 `PLAN_BUCKET` 을 뺀다.
 
 ```hcl
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = ">= 6.37"
+    }
+  }
+}
+
 locals {
   deploy = "${path.module}/deploy"
   table  = jsondecode(file("${local.deploy}/dynamodb/data-table.json"))
+  trust_vars = {
+    AWS_REGION = var.region
+    ACCOUNT    = var.account_id
+  }
   policy_vars = {
     AWS_REGION  = var.region
     ACCOUNT     = var.account_id
@@ -1267,7 +1298,7 @@ resource "aws_dynamodb_table" "data" {
 
 resource "aws_iam_role" "task" {
   name               = "acme-dbmon-task"
-  assume_role_policy = file("${local.deploy}/iam/trust-ecs-tasks.json")
+  assume_role_policy = templatefile("${local.deploy}/iam/trust-task.json", local.trust_vars)
 }
 
 resource "aws_iam_role_policy" "task" {

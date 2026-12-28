@@ -11,6 +11,14 @@ describe("스파크라인", () => {
     expect(container.querySelectorAll("polyline")).toHaveLength(2);
   });
 
+  it("시각을 주면 가로 위치가 시각을 따른다", () => {
+    const { container } = render(
+      <Sparkline values={[1, 2, 3]} times={[0, 10, 100]} label="성긴 추이" width={100} />,
+    );
+    const points = container.querySelector("polyline")?.getAttribute("points") ?? "";
+    expect(points.split(" ").map((p) => p.split(",")[0])).toEqual(["0.0", "10.0", "100.0"]);
+  });
+
   it("표본이 하나뿐이면 선을 그리지 않는다", () => {
     const { container } = render(<Sparkline values={[null, 5]} label="테스트 추이" />);
     expect(container.querySelector("svg")).toBeNull();
