@@ -1,0 +1,64 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DiscoveryReadOnly",
+      "Effect": "Allow",
+      "Action": [
+        "rds:DescribeDBInstances",
+        "rds:DescribeDBClusters",
+        "rds:DescribeDBParameters",
+        "rds:DescribeDBParameterGroups",
+        "rds:DescribeDBClusterParameters",
+        "rds:DescribeEvents",
+        "rds:DescribePendingMaintenanceActions",
+        "rds:ListTagsForResource"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "PutOwnMetrics",
+      "Effect": "Allow",
+      "Action": [
+        "cloudwatch:PutMetricData"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "cloudwatch:namespace": "dbmon"
+        }
+      }
+    },
+    {
+      "Sid": "MetricsRead",
+      "Effect": "Allow",
+      "Action": [
+        "cloudwatch:GetMetricData"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "SlowLogRead",
+      "Effect": "Allow",
+      "Action": [
+        "logs:FilterLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${AWS_REGION}:${ACCOUNT}:log-group:/aws/rds/instance/*/slowquery",
+        "arn:aws:logs:${AWS_REGION}:${ACCOUNT}:log-group:/aws/rds/instance/*/slowquery:*",
+        "arn:aws:logs:${AWS_REGION}:${ACCOUNT}:log-group:/aws/rds/cluster/*/slowquery",
+        "arn:aws:logs:${AWS_REGION}:${ACCOUNT}:log-group:/aws/rds/cluster/*/slowquery:*"
+      ]
+    },
+    {
+      "Sid": "EnhancedMonitoringRead",
+      "Effect": "Allow",
+      "Action": [
+        "logs:GetLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:*:${ACCOUNT}:log-group:RDSOSMetrics:log-stream:*"
+      ]
+    }
+  ]
+}

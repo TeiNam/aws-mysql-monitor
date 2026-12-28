@@ -14,7 +14,7 @@ English: [install.md](install.md).
 
 §1~8 은 콘솔·CLI 로 리소스를 하나씩 만든다. 앱이 무엇을 필요로 하고 각 권한을 왜 좁혔는지가
 그대로 보인다. 관리자는 같은 리소스를 Terraform 으로 배포하지만 그 코드는 공개하지 않는다.
-직접 IaC 로 옮긴다면 이 절들을 명세로 삼는다.
+직접 IaC 로 옮긴다면 이 절들을 명세로 삼고, §10 과 `deploy/` 의 JSON 에서 시작한다.
 
 §3(IAM)·§4(네트워크)를 꼼꼼히 읽는다 — **대상 DB 의 보안 그룹은 이 프로젝트가 관리하지 않는다.**
 
@@ -83,7 +83,7 @@ docker run --rm dbmon:dev --version
 | 테이블 | 키 | 비고 |
 |---|---|---|
 | `dbmon-data` | PK `S`, SK `S` | 슬로우 쿼리, 다이제스트, 롤업, 인스턴스, 체크포인트, 튜닝 권고. TTL 속성 `ttl`(35일). |
-| `dbmon-config` | PK `S`, SK `S` | 설정(`CFG/GLOBAL`), 정지 스코프, 리스. TTL 없음. |
+| `dbmon-config` | PK `S`, SK `S` | 설정(`CFG/GLOBAL`), 정지 스코프, 리스. TTL 속성 `ttl`(지금 만료되는 항목은 없다). |
 
 `dbmon-data` 에는 GSI 두 개가 필요하다.
 
@@ -1150,3 +1150,157 @@ aws iam simulate-principal-policy --policy-source-arn <태스크-롤-ARN> \
 
 **시뮬레이터가 권한 문제를 볼 수 있는 유일한 방법인 경우가 있다.** 로컬 개발은 관리자
 자격증명으로 돌기 때문에 조건 키 실수가 보이지 않는다.
+
+
+## 10. IaC 로 옮길 때
+
+Terraform 모듈은 제공하지 않는다. VPC·KMS·ALB·이름 규칙이 회사마다 달라서, 모듈로 만들면 변수가
+리소스보다 많아진다. 대신 **앱이 정하는 값은 파일로** 주고(`deploy/`), 나머지는 회사 표준을 따른다.
+
+### 앱이 정하는 것 — 바꾸면 동작하지 않는다
+
+| 대상 | 값 | 파일·근거 |
+|---|---|---|
+| DynamoDB | 테이블 두 개의 키, GSI 두 개와 `INCLUDE` 사영 | `deploy/dynamodb/*.json` |
+| DynamoDB TTL | 속성 `ttl`. **JSON 에 없다** — `create-table` 입력이 TTL 을 받지 않는다 | §2 |
+| 태스크 롤 | 저장소·계획 버킷·탐색·권한 상승 차단 | `deploy/iam/task-*.json` |
+| 실행 롤 | 관리형 `AmazonECSTaskExecutionRolePolicy` + KMS·시크릿 | `deploy/iam/execution.json` |
+| 계획 버킷 (선택) | 접두어 `ttl35/`, 만료 40일(항목 TTL 35일보다 길게), VPC 엔드포인트 전용 | `deploy/s3/plan-bucket-policy.json`, §2 |
+| 컨테이너 | arm64, 포트 8080, UID 10001 | §1 |
+| 컨테이너 헬스체크 | `["CMD", "/usr/local/bin/dbmon", "healthcheck"]`. ECS 는 이미지의 `HEALTHCHECK` 를 무시하므로 태스크 정의에 적는다 | §4 |
+| 타깃 그룹 헬스체크 | `/readyz` | §4 |
+| ALB 유휴 타임아웃 | 300초 이상 | §4 |
+| `stopTimeout` | `http.shutdown_grace_secs`(45)보다 크게, Fargate 상한 120 이하 | §5 |
+| 환경변수 | 앱이 아는 키만. 토큰은 `environment` 가 아니라 `secrets` 로 | §5 |
+
+### 회사가 정하는 것
+
+| 대상 | 앱에 알려 줄 것 |
+|---|---|
+| 테이블·버킷 이름 | `storage.data_table`, `storage.config_table`, `storage.plan_bucket` |
+| 역할 이름·권한 경계·태그 | 없음 |
+| VPC·서브넷·보안 그룹 | `discovery.allowed_vpc_ids`(`prd` 가 아니면 필수). 계획 버킷을 쓰면 태스크 서브넷의 라우트 테이블에 S3 게이트웨이 엔드포인트가 있어야 한다 |
+| KMS 키 | 없음. 키 정책이 IAM 에 위임하지 않으면 IAM 정책만으로는 열리지 않는다 |
+| ALB·도메인·인증서 | ALB 가 없으면 `http.deregistration_wait_secs=0` |
+| Spot·배포 방식·상태 백엔드 | 없음 |
+
+### `deploy/` 의 파일
+
+`${NAME}` 자리를 채워서 쓴다. Terraform `templatefile` 과 `envsubst` 가 그대로 읽는다. CDK 는 문자열을
+치환한 뒤 `PolicyDocument.fromJson` 에 넣고, CloudFormation 은 내용을 `Fn::Sub` 로 감싼다.
+
+| 변수 | 값 |
+|---|---|
+| `AWS_REGION`, `ACCOUNT` | 배포 리전, 계정 ID |
+| `KEY_ARN` | 테이블·버킷을 암호화하는 KMS 키 |
+| `DATA_ARN`, `CFG_ARN` | 두 테이블의 ARN |
+| `SECRET_ARN` | 접속 토큰 시크릿 |
+| `PLAN_BUCKET`, `VPCE_ID` | 계획 버킷 이름, S3 게이트웨이 엔드포인트 ID |
+
+파일이 다루지 않는 권한은 환경마다 모양이 달라서 해당 절을 보고 쓴다: IAM DB 인증(§3.3), 멀티
+리전(§3.5), 멀티 계정(§3.6), Bedrock(§3.7), 알림 채널 비밀(§3.8). 파티션은 `arn:aws` 로 적혀 있다.
+
+### Terraform 예
+
+AWS provider 6.x 기준. 이름과 `var.*` 는 회사 값이고, `aws_dynamodb_table.config` 는 GSI 없이 같은
+모양이다. 계획 버킷을 쓰지 않으면 `task-plans` 와 `PLAN_BUCKET` 을 뺀다.
+
+```hcl
+locals {
+  deploy = "${path.module}/deploy"
+  table  = jsondecode(file("${local.deploy}/dynamodb/data-table.json"))
+  policy_vars = {
+    AWS_REGION  = var.region
+    ACCOUNT     = var.account_id
+    KEY_ARN     = var.kms_key_arn
+    DATA_ARN    = aws_dynamodb_table.data.arn
+    CFG_ARN     = aws_dynamodb_table.config.arn
+    PLAN_BUCKET = var.plan_bucket
+  }
+}
+
+resource "aws_dynamodb_table" "data" {
+  name                        = "acme-dbmon-data"
+  billing_mode                = local.table.BillingMode
+  hash_key                    = "PK"
+  range_key                   = "SK"
+  deletion_protection_enabled = true
+
+  dynamic "attribute" {
+    for_each = local.table.AttributeDefinitions
+    content {
+      name = attribute.value.AttributeName
+      type = attribute.value.AttributeType
+    }
+  }
+
+  dynamic "global_secondary_index" {
+    for_each = local.table.GlobalSecondaryIndexes
+    iterator = gsi
+    content {
+      name               = gsi.value.IndexName
+      projection_type    = gsi.value.Projection.ProjectionType
+      non_key_attributes = gsi.value.Projection.NonKeyAttributes
+
+      dynamic "key_schema" {
+        for_each = gsi.value.KeySchema
+        content {
+          attribute_name = key_schema.value.AttributeName
+          key_type       = key_schema.value.KeyType
+        }
+      }
+    }
+  }
+
+  ttl {
+    attribute_name = "ttl"
+    enabled        = true
+  }
+  point_in_time_recovery {
+    enabled = true
+  }
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = var.kms_key_arn
+  }
+}
+
+resource "aws_iam_role" "task" {
+  name               = "acme-dbmon-task"
+  assume_role_policy = file("${local.deploy}/iam/trust-ecs-tasks.json")
+}
+
+resource "aws_iam_role_policy" "task" {
+  for_each = toset(["task-storage", "task-plans", "task-discovery", "task-deny-authz-writes"])
+  name     = each.key
+  role     = aws_iam_role.task.id
+  policy   = templatefile("${local.deploy}/iam/${each.key}.json", local.policy_vars)
+}
+```
+
+IAM DB 인증은 대상 목록에서 만든다. Aurora 는 `cluster-` ID 다(§3.3).
+
+```hcl
+resource "aws_iam_role_policy" "db_auth" {
+  name = "db-auth"
+  role = aws_iam_role.task.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["rds-db:connect"]
+      Resource = formatlist("arn:aws:rds-db:${var.region}:${var.account_id}:dbuser:%s/dbmon", var.db_resource_ids)
+    }]
+  })
+}
+```
+
+### 조심할 것
+
+- **이미 있는 VPC·서브넷·VPC 엔드포인트는 `resource` 가 아니라 `data` 로 참조한다.** `resource` 로
+  가져오면 이 스택의 `destroy` 가 다른 서비스의 네트워크를 지운다.
+- **대상 DB 의 보안 그룹은 보통 다른 팀 것이다.** 통째로 관리하지 말고 3306 인바운드 규칙 하나만
+  추가하거나 그 팀에 요청한다.
+- **테이블과 KMS 키에 `prevent_destroy` 를 건다.** 키를 지우면 테이블과 백업을 읽을 수 없다.
+- **접속 토큰의 값을 코드나 상태 파일에 두지 않는다.** 시크릿 껍데기만 IaC 로 만들고 값은 따로 넣는다.
+- **적용한 뒤 §3.10 의 시뮬레이터와 §8 의 확인을 그대로 돌린다.** `plan` 은 조건 키 실수를 잡지 못한다.

@@ -6,6 +6,7 @@ docs
 web/node_modules
 web/dist
 infra
+deploy
 local
 tests
 *.md

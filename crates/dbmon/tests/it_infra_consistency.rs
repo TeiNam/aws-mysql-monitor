@@ -547,6 +547,66 @@ fn the_install_guide_matches_the_iam_policies() {
     }
 }
 
+/// `${NAME}` → `$NAME`.
+fn unbraced(text: &str) -> String {
+    let mut parts = text.split("${");
+    let head = parts.next().unwrap_or_default().to_string();
+    parts.fold(head, |out, part| {
+        let (name, rest) = part.split_once('}').expect("닫히지 않은 `${`");
+        format!("{out}${name}{rest}")
+    })
+}
+
+/// **`deploy/` 의 JSON 이 설치 문서의 명령과 같아야 한다.**
+///
+/// 같은 정책을 문서(CLI 로 설치)와 파일(IaC 로 설치)이 각각 싣는다. 한쪽만 고치면 설치 방법에
+/// 따라 권한이 달라지고, 그 차이는 `AccessDenied` 나 빈 화면으로만 드러난다.
+#[test]
+fn deploy_files_match_the_install_guide() {
+    let policies = [
+        ("trust-ecs-tasks", "deploy/iam/trust-ecs-tasks.json"),
+        ("exec-inline", "deploy/iam/execution.json"),
+        ("storage", "deploy/iam/task-storage.json"),
+        ("plans", "deploy/iam/task-plans.json"),
+        ("discovery", "deploy/iam/task-discovery.json"),
+        ("deny-authz", "deploy/iam/task-deny-authz-writes.json"),
+        ("plan-bucket", "deploy/s3/plan-bucket-policy.json"),
+    ];
+    let json = |name: &str, text: &str| -> serde_json::Value {
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("{name}: JSON 이 아니다: {e}"))
+    };
+    for doc_name in ["docs/install.md", "docs/install.ko.md"] {
+        let doc = read(doc_name);
+        for (heredoc, file) in policies {
+            let body = doc
+                .split_once(&format!("cat > /tmp/{heredoc}.json <<"))
+                .and_then(|(_, rest)| rest.split_once('\n'))
+                .and_then(|(_, rest)| rest.split_once("\nJSON\n"))
+                .unwrap_or_else(|| panic!("{doc_name} 에 {heredoc}.json 을 만드는 명령이 없다"))
+                .0;
+            // 문서는 셸 변수(`$NAME`), 파일은 `templatefile`·`envsubst` 가 읽는 `${NAME}` 이다.
+            let published = unbraced(&read(file));
+            assert_eq!(
+                json(heredoc, body),
+                json(file, &published),
+                "{file} 이 {doc_name} 의 {heredoc}.json 과 다르다"
+            );
+        }
+
+        let indexes = doc
+            .split_once("--global-secondary-indexes '")
+            .and_then(|(_, rest)| rest.split_once('\''))
+            .unwrap_or_else(|| panic!("{doc_name} 에 GSI 정의가 없다"))
+            .0;
+        let table = json("data-table.json", &read("deploy/dynamodb/data-table.json"));
+        assert_eq!(
+            json(doc_name, indexes),
+            table["GlobalSecondaryIndexes"],
+            "{doc_name} 의 GSI 가 deploy/dynamodb/data-table.json 과 다르다"
+        );
+    }
+}
+
 /// **버전의 정본이 하나여야 한다.**
 ///
 /// `Cargo.toml` 의 `workspace.package.version` 이 정본이고 `clap` 이 `--version` 을 그

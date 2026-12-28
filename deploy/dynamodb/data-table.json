@@ -1,5 +1,5 @@
 {
-  "TableName": "dbmon-data-local",
+  "TableName": "dbmon-data",
   "BillingMode": "PAY_PER_REQUEST",
   "AttributeDefinitions": [
     {

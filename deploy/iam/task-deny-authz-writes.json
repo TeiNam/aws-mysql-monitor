@@ -1,0 +1,44 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyUserRecordWrites",
+      "Effect": "Deny",
+      "Action": [
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:BatchWriteItem"
+      ],
+      "Resource": [
+        "${CFG_ARN}"
+      ],
+      "Condition": {
+        "ForAnyValue:StringLike": {
+          "dynamodb:LeadingKeys": [
+            "USER#*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "DenyAuditMutation",
+      "Effect": "Deny",
+      "Action": [
+        "dynamodb:UpdateItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:BatchWriteItem"
+      ],
+      "Resource": [
+        "${CFG_ARN}"
+      ],
+      "Condition": {
+        "ForAnyValue:StringLike": {
+          "dynamodb:LeadingKeys": [
+            "AUDIT#*"
+          ]
+        }
+      }
+    }
+  ]
+}

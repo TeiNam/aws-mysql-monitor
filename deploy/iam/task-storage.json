@@ -1,0 +1,50 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DynamoDbData",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:BatchGetItem",
+        "dynamodb:Query",
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem",
+        "dynamodb:BatchWriteItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:DescribeTable"
+      ],
+      "Resource": [
+        "${DATA_ARN}",
+        "${DATA_ARN}/index/*",
+        "${CFG_ARN}",
+        "${CFG_ARN}/index/*"
+      ]
+    },
+    {
+      "Sid": "DenyScan",
+      "Effect": "Deny",
+      "Action": [
+        "dynamodb:Scan"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "KmsUse",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Decrypt",
+        "kms:GenerateDataKey",
+        "kms:DescribeKey"
+      ],
+      "Resource": "${KEY_ARN}",
+      "Condition": {
+        "StringLike": {
+          "kms:ViaService": [
+            "dynamodb.${AWS_REGION}.amazonaws.com"
+          ]
+        }
+      }
+    }
+  ]
+}

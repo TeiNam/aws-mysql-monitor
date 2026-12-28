@@ -159,7 +159,7 @@ local-init:
     if ! ddb describe-table --table-name dbmon-data-local >/dev/null 2>&1; then
       # 스키마는 JSON 파일로 둔다. CLI 단축 문법은 중첩 JSON 을 받지 않고,
       # just 는 이중 중괄호를 보간으로 해석하므로 인라인으로 쓰면 양쪽에서 깨진다.
-      ddb create-table --cli-input-json file://local/table.json >/dev/null
+      ddb create-table --cli-input-json file://deploy/dynamodb/data-table.json --table-name dbmon-data-local >/dev/null
       echo "테이블 생성: dbmon-data-local"
     else
       echo "테이블 있음: dbmon-data-local"
@@ -168,7 +168,7 @@ local-init:
     # 설정 테이블. **정지 스코프가 여기 산다** — 없으면 리더 루프가 매 tick
     # 'ResourceNotFoundException' 을 찍고 정지가 동작하지 않는다.
     if ! ddb describe-table --table-name dbmon-config-local >/dev/null 2>&1; then
-      ddb create-table --cli-input-json file://local/config-table.json >/dev/null
+      ddb create-table --cli-input-json file://deploy/dynamodb/config-table.json --table-name dbmon-config-local >/dev/null
       echo "테이블 생성: dbmon-config-local"
     else
       echo "테이블 있음: dbmon-config-local"

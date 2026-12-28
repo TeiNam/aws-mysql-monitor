@@ -16,7 +16,7 @@ Korean: [install.ko.md](install.ko.md).
 Sections 1–8 create every resource by hand with the console or CLI, and show exactly what the app
 needs and why each permission is narrowed. The maintainer deploys the same resources with
 Terraform, which is not published. If you codify them in your own IaC, treat these sections as
-the specification.
+the specification and start from §10 and the JSON files in `deploy/`.
 
 §3 (IAM) and §4 (networking) are the sections to read carefully — the target database's security
 group is **not** managed by this project.
@@ -86,7 +86,7 @@ Two tables. **They must exist before the task starts** — the app does not crea
 | Table | Keys | Notes |
 |---|---|---|
 | `dbmon-data` | PK `S`, SK `S` | Slow queries, digests, rollups, instances, checkpoints, tuning advice. TTL attribute `ttl` (35 days). |
-| `dbmon-config` | PK `S`, SK `S` | Settings (`CFG/GLOBAL`), pause scopes, leases. No TTL. |
+| `dbmon-config` | PK `S`, SK `S` | Settings (`CFG/GLOBAL`), pause scopes, leases. TTL attribute `ttl` (nothing expires today). |
 
 `dbmon-data` needs two GSIs:
 
@@ -1164,3 +1164,163 @@ aws iam simulate-principal-policy --policy-source-arn <task-role-arn> \
 
 **The simulator is sometimes the only way to see a permission problem**, because local development
 runs with administrator credentials and hides condition-key mistakes.
+
+
+## 10. Moving to your own IaC
+
+There is no Terraform module. VPCs, KMS, ALBs and naming rules differ per company, and a module would
+end up with more variables than resources. Instead, **what the app fixes ships as files** (`deploy/`),
+and the rest follows your own standards.
+
+### Fixed by the app — changing these breaks it
+
+| Item | Value | File / reason |
+|---|---|---|
+| DynamoDB | keys of both tables, two GSIs with `INCLUDE` projection | `deploy/dynamodb/*.json` |
+| DynamoDB TTL | attribute `ttl`. **Not in the JSON** — `create-table` input does not accept TTL | §2 |
+| Task role | storage, plan bucket, discovery, privilege-escalation deny | `deploy/iam/task-*.json` |
+| Execution role | managed `AmazonECSTaskExecutionRolePolicy` + KMS and secret | `deploy/iam/execution.json` |
+| Plan bucket (optional) | prefix `ttl35/`, 40-day expiry (longer than the 35-day item TTL), VPC endpoint only | `deploy/s3/plan-bucket-policy.json`, §2 |
+| Container | arm64, port 8080, UID 10001 | §1 |
+| Container health check | `["CMD", "/usr/local/bin/dbmon", "healthcheck"]`. ECS ignores the image's `HEALTHCHECK`, so put it in the task definition | §4 |
+| Target group health check | `/readyz` | §4 |
+| ALB idle timeout | 300 seconds or more | §4 |
+| `stopTimeout` | above `http.shutdown_grace_secs` (45), at most 120 (the Fargate limit) | §5 |
+| Environment | only keys the app knows. The token goes in `secrets`, not `environment` | §5 |
+
+### Decided by you
+
+| Item | What the app needs to know |
+|---|---|
+| Table and bucket names | `storage.data_table`, `storage.config_table`, `storage.plan_bucket` |
+| Role names, permissions boundary, tags | nothing |
+| VPC, subnets, security groups | `discovery.allowed_vpc_ids` (required unless `prd`). With a plan bucket, the task subnets' route tables need the S3 gateway endpoint |
+| KMS key | nothing. If the key policy does not delegate to IAM, the IAM policies alone do not grant access |
+| ALB, domain, certificate | without an ALB, `http.deregistration_wait_secs=0` |
+| Spot, deployment method, state backend | nothing |
+
+### The files in `deploy/`
+
+Fill in the `${NAME}` placeholders. Terraform's `templatefile` and `envsubst` read them as they are. In
+CDK, substitute the strings and pass the result to `PolicyDocument.fromJson`; in CloudFormation, wrap
+the content in `Fn::Sub`.
+
+| Variable | Value |
+|---|---|
+| `AWS_REGION`, `ACCOUNT` | deployment region, account ID |
+| `KEY_ARN` | KMS key that encrypts the tables and the bucket |
+| `DATA_ARN`, `CFG_ARN` | ARNs of the two tables |
+| `SECRET_ARN` | the access-token secret |
+| `PLAN_BUCKET`, `VPCE_ID` | plan bucket name, S3 gateway endpoint ID |
+
+Permissions whose shape depends on your environment are not in the files; write them from their
+sections: IAM database auth (§3.3), multi-region (§3.5), multi-account (§3.6), Bedrock (§3.7),
+channel secrets (§3.8). The partition is written as `arn:aws`.
+
+### Terraform example
+
+For AWS provider 6.x. Names and `var.*` are yours, and `aws_dynamodb_table.config` has the same shape
+without GSIs. Without a plan bucket, drop `task-plans` and `PLAN_BUCKET`.
+
+```hcl
+locals {
+  deploy = "${path.module}/deploy"
+  table  = jsondecode(file("${local.deploy}/dynamodb/data-table.json"))
+  policy_vars = {
+    AWS_REGION  = var.region
+    ACCOUNT     = var.account_id
+    KEY_ARN     = var.kms_key_arn
+    DATA_ARN    = aws_dynamodb_table.data.arn
+    CFG_ARN     = aws_dynamodb_table.config.arn
+    PLAN_BUCKET = var.plan_bucket
+  }
+}
+
+resource "aws_dynamodb_table" "data" {
+  name                        = "acme-dbmon-data"
+  billing_mode                = local.table.BillingMode
+  hash_key                    = "PK"
+  range_key                   = "SK"
+  deletion_protection_enabled = true
+
+  dynamic "attribute" {
+    for_each = local.table.AttributeDefinitions
+    content {
+      name = attribute.value.AttributeName
+      type = attribute.value.AttributeType
+    }
+  }
+
+  dynamic "global_secondary_index" {
+    for_each = local.table.GlobalSecondaryIndexes
+    iterator = gsi
+    content {
+      name               = gsi.value.IndexName
+      projection_type    = gsi.value.Projection.ProjectionType
+      non_key_attributes = gsi.value.Projection.NonKeyAttributes
+
+      dynamic "key_schema" {
+        for_each = gsi.value.KeySchema
+        content {
+          attribute_name = key_schema.value.AttributeName
+          key_type       = key_schema.value.KeyType
+        }
+      }
+    }
+  }
+
+  ttl {
+    attribute_name = "ttl"
+    enabled        = true
+  }
+  point_in_time_recovery {
+    enabled = true
+  }
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = var.kms_key_arn
+  }
+}
+
+resource "aws_iam_role" "task" {
+  name               = "acme-dbmon-task"
+  assume_role_policy = file("${local.deploy}/iam/trust-ecs-tasks.json")
+}
+
+resource "aws_iam_role_policy" "task" {
+  for_each = toset(["task-storage", "task-plans", "task-discovery", "task-deny-authz-writes"])
+  name     = each.key
+  role     = aws_iam_role.task.id
+  policy   = templatefile("${local.deploy}/iam/${each.key}.json", local.policy_vars)
+}
+```
+
+Generate IAM database auth from your target list. For Aurora, use the `cluster-` ID (§3.3).
+
+```hcl
+resource "aws_iam_role_policy" "db_auth" {
+  name = "db-auth"
+  role = aws_iam_role.task.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["rds-db:connect"]
+      Resource = formatlist("arn:aws:rds-db:${var.region}:${var.account_id}:dbuser:%s/dbmon", var.db_resource_ids)
+    }]
+  })
+}
+```
+
+### Watch out for
+
+- **Reference an existing VPC, subnets and VPC endpoints with `data`, not `resource`.** If you import
+  them as `resource`, destroying this stack deletes other services' networking.
+- **The target database's security group usually belongs to another team.** Do not manage the whole
+  group; add the single 3306 inbound rule, or ask that team to.
+- **Set `prevent_destroy` on the tables and the KMS key.** Without the key, neither the tables nor
+  their backups can be read.
+- **Keep the access token's value out of code and state.** Create the empty secret with IaC and set
+  the value separately.
+- **After applying, run the simulator in §3.10 and the checks in §8.** `plan` does not catch
+  condition-key mistakes.

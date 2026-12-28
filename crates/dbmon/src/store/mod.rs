@@ -1323,35 +1323,47 @@ pub(crate) mod tests {
             super::GSI2_PROJECTED.len(),
             "두 인덱스의 사영이 같아졌다 — 한쪽을 복사한 것이 아닌지 확인한다"
         );
+    }
 
-        // **로컬 DynamoDB 테이블도 같아야 한다.** `just local-init` 이 이 JSON 을 쓴다.
-        let local: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../local/table.json"
-            ))
-            .expect("local/table.json"),
-        )
-        .expect("JSON");
-        for (idx, want) in [
-            ("GSI1", super::GSI1_PROJECTED),
-            ("GSI2", super::GSI2_PROJECTED),
-        ] {
-            let g = local["GlobalSecondaryIndexes"]
-                .as_array()
-                .expect("배열")
+    /// **공개하는 테이블 정의(`deploy/dynamodb/`)가 코드와 같아야 한다.** 설치하는 쪽의 IaC 와
+    /// `just local-init` 이 이 파일을 쓴다. Terraform 과 달리 공개 파일이므로 CI 에서도 돈다.
+    #[test]
+    fn the_published_table_definition_matches_the_code() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../deploy/dynamodb/data-table.json"))
+                .expect("JSON");
+        let published = table["GlobalSecondaryIndexes"].as_array().expect("배열");
+        assert_eq!(published.len(), 2);
+        for idx in ["GSI1", "GSI2"] {
+            let g = published
                 .iter()
                 .find(|g| g["IndexName"] == idx)
-                .unwrap_or_else(|| panic!("{idx} 가 local/table.json 에 없다"));
+                .unwrap_or_else(|| panic!("{idx} 가 data-table.json 에 없다"));
+            let want = super::gsi_definition(idx);
+            let keys: Vec<&str> = want
+                .key_schema()
+                .iter()
+                .map(|k| k.attribute_name())
+                .collect();
+            assert_eq!(g["KeySchema"][0]["AttributeName"], keys[0], "{idx}");
+            assert_eq!(g["KeySchema"][1]["AttributeName"], keys[1], "{idx}");
             assert_eq!(g["Projection"]["ProjectionType"], "INCLUDE", "{idx}");
-            let mut got: Vec<String> = g["Projection"]["NonKeyAttributes"]
+            let mut got: Vec<&str> = g["Projection"]["NonKeyAttributes"]
                 .as_array()
                 .expect("배열")
                 .iter()
-                .map(|v| v.as_str().expect("문자열").to_string())
+                .map(|v| v.as_str().expect("문자열"))
                 .collect();
-            got.sort();
-            assert_eq!(got, sorted(want), "local/table.json 의 {idx}");
+            let mut projected: Vec<&str> = want
+                .projection()
+                .expect("사영")
+                .non_key_attributes()
+                .iter()
+                .map(String::as_str)
+                .collect();
+            got.sort_unstable();
+            projected.sort_unstable();
+            assert_eq!(got, projected, "data-table.json 의 {idx} 사영");
         }
     }
 
